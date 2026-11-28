@@ -20,6 +20,7 @@
  */
 
 const fs = require("fs");
+const path = require("path");
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const MAX_TABS = 2;
@@ -50,8 +51,13 @@ function resolveProfileDir() {
 }
 
 function resolveDisplay() {
-  if (process.env.DISPLAY) return;
-  if (fs.existsSync("/tmp/.X11-unix/X0")) process.env.DISPLAY = ":0";
+  if (!process.env.DISPLAY && fs.existsSync("/tmp/.X11-unix/X0")) process.env.DISPLAY = ":0";
+  if (!process.env.XAUTHORITY) {
+    const homeAuth = process.env.HOME ? path.join(process.env.HOME, ".Xauthority") : null;
+    if (homeAuth && fs.existsSync(homeAuth)) {
+      process.env.XAUTHORITY = homeAuth;
+    }
+  }
 }
 
 function getContext() {
