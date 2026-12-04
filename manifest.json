@@ -1,4 +1,5 @@
 {
+  "id": "direct-streams-providers",
   "name": "Direct Streams Providers",
   "version": "1.0.14",
   "scrapers": [
