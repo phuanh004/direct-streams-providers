@@ -100,6 +100,15 @@ https://raw.githubusercontent.com/phuanh004/direct-streams-providers/refs/heads/
 > ⚠️ **Important Android TV Setting:**
 > In Nuvio TV under **Settings → Content & Discovery → Plugins**, ensure **"Enable plugin providers globally"** is toggled **ON**. If this toggle is disabled, Nuvio will hide all plugin streams during discovery.
 
+### What works with vs. without the companion server (Pi)
+
+| Setup | 7Movies (VidLink + `7movies.ac` fallback) | Movy (up to 4K HLS + Reno fallback) | FlyStream | Notes |
+|---|---|---|---|---|
+| **Nuvio + GitHub manifest** (*Settings → Plugins*) | **Works** | **Works** | `0` streams | Runs 100% on the TV/phone/PC. FlyStream needs the companion's browser cookies. |
+| **Nuvio + Companion manifest**, companion **off / away from home** | **Still works** | **Still works** | `0` streams | Cached `7movies.js` and `movy.js` still run directly; only updates and FlyStream need the companion. |
+| **WuPlay / Stremio** pointing at LAN companion (`:7070`) | Down if off | Down if off | Down if off | Stremio/WuPlay query the server for every stream & subtitle request. |
+| **WuPlay / Stremio** on **Cloudflare Workers** (`worker.js`) | **Works** | **Works** | `0` streams | Works globally with no Pi (incl. IMDb→TMDB + subtitle proxy); Workers cannot run Chromium for FlyStream. |
+
 ---
 
 ## 📺 Installation on WuPlay & Stremio
