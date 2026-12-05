@@ -82,6 +82,54 @@ async function run() {
   assert.strictEqual(await host.getUserAgent(), "StubUA/1.0");
   console.log(`✓ 10 execute() calls: ${stats.uaEvaluates - uaBefore} UA evaluates (cached), ${stats.cookieReads - cookieBefore} cookie reads`);
 
+  // resolveDisplay: populates XAUTHORITY when DISPLAY is already set, skips when HEADLESS=1
+  const fs = require("fs");
+  const os = require("os");
+  const path = require("path");
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsp-xauth-"));
+  const xauthFile = path.join(tmpHome, ".Xauthority");
+  fs.writeFileSync(xauthFile, "stub");
+  const savedEnv = {
+    DISPLAY: process.env.DISPLAY,
+    XAUTHORITY: process.env.XAUTHORITY,
+    HOME: process.env.HOME,
+    CHALLENGE_BROWSER_HEADLESS: process.env.CHALLENGE_BROWSER_HEADLESS,
+  };
+  try {
+    process.env.DISPLAY = ":0";
+    delete process.env.XAUTHORITY;
+    process.env.HOME = tmpHome;
+    delete process.env.CHALLENGE_BROWSER_HEADLESS;
+    host.resolveDisplay();
+    assert.strictEqual(process.env.XAUTHORITY, xauthFile, "XAUTHORITY resolved even when DISPLAY is already set");
+
+    delete process.env.XAUTHORITY;
+    process.env.CHALLENGE_BROWSER_HEADLESS = "1";
+    host.resolveDisplay();
+    assert.strictEqual(process.env.XAUTHORITY, undefined, "headless mode must not set XAUTHORITY");
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+  console.log("✓ resolveDisplay: XAUTHORITY populated with DISPLAY set; skipped when headless");
+
+  // Kept-tab hard evaluate timeout cap drops wedged tab cleanly
+  const origNewPage = ctx.newPage;
+  ctx.newPage = async () => {
+    const p = makePage(ctx);
+    p.evaluate = () => new Promise(() => {});
+    return p;
+  };
+  await assert.rejects(
+    host.execute("https://example.test/hung", { reuse: true, evaluateJs: "hang", evaluateCapMs: 50 }),
+    /kept page evaluate timed out after 50ms/
+  );
+  ctx.newPage = origNewPage;
+  console.log("✓ kept-tab evaluateCapMs drops wedged tab instead of hanging forever");
+
   await host.close();
   console.log("\n🎉 Challenge browser host offline tests passed\n");
 }

@@ -84,6 +84,7 @@ async function buildProvider(providerName) {
 
     try {
         const result = await esbuild.build({
+            absWorkingDir: __dirname,
             entryPoints: [entryPoint],
             bundle: true,
             outfile: outFile,

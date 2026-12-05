@@ -1,12 +1,12 @@
 {
   "name": "Direct Streams Providers",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "scrapers": [
     {
       "id": "7movies",
       "name": "7Movies",
-      "description": "7movies.ac sources (VidLink upstream) - direct MP4/HLS with subtitles",
-      "version": "1.0.6",
+      "description": "7movies.ac sources (VidLink + direct fallback) - direct MP4/HLS/MKV with subtitles",
+      "version": "1.0.7",
       "author": "Anh Pham",
       "supportedTypes": [
         "movie",
@@ -27,7 +27,7 @@
       "id": "movy",
       "name": "Movy",
       "description": "movy.sx sources (wecollege API, mvm1-decrypted) - direct HLS up to 4K with subtitles",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "author": "Anh Pham",
       "supportedTypes": [
         "movie",
@@ -47,7 +47,7 @@
       "id": "flystream",
       "name": "FlyStream",
       "description": "flystream.net sources (JSON /api/streams) - direct HLS up to 4K HEVC",
-      "version": "1.0.7",
+      "version": "1.0.8",
       "author": "Anh Pham",
       "supportedTypes": [
         "movie",

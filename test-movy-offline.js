@@ -32,6 +32,10 @@ function resetWorld(over) {
       seedValue: 0,
       servers: {}, // name -> { status, sources, delayMs, hang, unauthorizedOnce }
       calls: [], // { server, params, t }
+      metaCalls: 0,
+      htmlMetaCalls: 0,
+      abortedUrls: [],
+      metaMode: "json", // json | htmlFallback
       details: { title: "Jimmy O. Yang: Finally Home", year: 2026, imdbId: "tt40642070" },
       t0: Date.now(),
     },
@@ -47,7 +51,11 @@ function encrypt(obj, seed, mediaId) {
 const reply = (status, text) => ({ ok: status >= 200 && status < 300, status, text: async () => text, json: async () => JSON.parse(text) });
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
-global.fetch = async (url) => {
+global.fetch = async (url, init) => {
+  const signal = init && init.signal;
+  if (signal) {
+    signal.addEventListener("abort", () => world.abortedUrls.push(String(url)), { once: true });
+  }
   const u = new URL(url);
   if (u.origin === API && u.pathname === "/seed") {
     world.seedCalls++;
@@ -60,21 +68,57 @@ global.fetch = async (url) => {
     const params = Object.fromEntries(u.searchParams.entries());
     world.calls.push({ server, params, t: Date.now() - world.t0 });
     const b = world.servers[server] || { status: 500 };
-    if (b.hang) return new Promise(() => {});
+    if (b.hang) {
+      return new Promise((_, reject) => {
+        if (signal) signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
     if (b.delayMs) await delay(b.delayMs);
     if (b.unauthorizedOnce && !b._did401) {
       b._did401 = true;
       return reply(401, "unauthorized");
     }
     if (b.status && b.status !== 200) return reply(b.status, "err");
-    return reply(200, encrypt({ sources: b.sources || [], subtitles: [] }, params.seed, params.tmdbId));
+    return reply(200, encrypt({ sources: b.sources || [], subtitles: b.subtitles || [] }, params.seed, params.tmdbId));
+  }
+  if (u.origin === "https://db.wecollege.net") {
+    world.metaCalls++;
+    if (world.metaMode === "htmlFallback") return reply(500, "err");
+    if (!world.details) return reply(404, "{}");
+    const isTv = u.pathname.includes("/tv/");
+    const d = world.details;
+    return reply(
+      200,
+      JSON.stringify(
+        isTv
+          ? {
+              name: d.title,
+              first_air_date: d.year ? d.year + "-01-01" : "",
+              number_of_seasons: Array.isArray(d.seasons) ? d.seasons.length : undefined,
+              external_ids: { imdb_id: d.imdbId },
+            }
+          : {
+              title: d.title,
+              release_date: d.year ? d.year + "-01-01" : "",
+              external_ids: { imdb_id: d.imdbId },
+            }
+      )
+    );
   }
   if (u.origin === "https://www.movy.sx") {
+    world.htmlMetaCalls++;
     if (!world.details) return reply(404, "");
     const nd = { props: { pageProps: { details: world.details } } };
     return reply(200, `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nd)}</script></html>`);
   }
-  if (u.hostname === "subtitles.vidy.st") return reply(200, "[]");
+  if (u.hostname === "subtitles.vidy.st") {
+    if (world.hangSubs) {
+      return new Promise((_, reject) => {
+        if (signal) signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    return reply(200, "[]");
+  }
   if (u.hostname === "cdn.example" && world.masters && url in world.masters) {
     const m = world.masters[url];
     if (m.hang) return new Promise(() => {});
@@ -235,6 +279,32 @@ async function run() {
   const ranked = sortByQuality(["720p", "Auto", "900p", "4K", "1080p", "Unknown", "240p"].map((q) => ({ quality: q }))).map((x) => x.quality);
   assert.deepStrictEqual(ranked, ["4K", "1080p", "900p", "720p", "Auto", "Unknown", "240p"]);
   console.log("✓ 900p ranks between 1080p and 720p");
+
+  // 13. HTML metadata fallback when db.wecollege.net fails + detailCache reuse across episodes
+  resetWorld({ metaMode: "htmlFallback", details: { title: "Fallback HTML Show", year: 2025, imdbId: "tt5555555", seasons: [{}, {}] } });
+  world.servers.miami = { status: 200, sources: [src("1080p", "hf")] };
+  s = await getStreams("99002", "series", 1, 1);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(world.htmlMetaCalls, 1, "falls back to movy.sx HTML when db.wecollege.net returns 500");
+  assert(s[0].title.startsWith("S01E01"), "series normalized to tv");
+  s = await getStreams("99002", "series", 1, 2);
+  assert.strictEqual(world.htmlMetaCalls, 1, "repeat episode reuses cached metadata");
+  console.log("✓ HTML metadata fallback + detailCache reuse across episodes + series normalization");
+
+  // 14. Unused subtitle fetch and losing fallback fetches are aborted before getStreams returns
+  resetWorld({ hangSubs: true });
+  world.servers.miami = {
+    status: 200,
+    sources: [src("1080p", "ab")],
+    subtitles: [{ url: "https://sub.example/en.vtt", language: "en", display: "English" }],
+  };
+  s = await getStreams("1644921", "movie");
+  assert.strictEqual(s.length, 1);
+  assert(
+    world.abortedUrls.some((u) => u.includes("subtitles.vidy.st")),
+    "hanging subtitle fetch must be aborted when payloadSubs is present"
+  );
+  console.log("✓ dangling subtitle fetch aborted on exit (Windows QuickJS safety)");
 
   console.log("\n🎉 Movy fallback offline tests passed\n");
 }

@@ -20,6 +20,7 @@
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const DEFAULT_TIMEOUT_MS = 15000;
@@ -31,6 +32,7 @@ const INTERSTITIAL_TITLE = /not a bot|checking your browser|ddos-guard/i;
 let contextPromise = null;
 let activeTabs = 0;
 const waiters = [];
+let waiterHead = 0;
 
 function loadBrowserEngine() {
   try {
@@ -51,9 +53,11 @@ function resolveProfileDir() {
 }
 
 function resolveDisplay() {
+  if (process.env.CHALLENGE_BROWSER_HEADLESS === "1") return;
   if (!process.env.DISPLAY && fs.existsSync("/tmp/.X11-unix/X0")) process.env.DISPLAY = ":0";
   if (!process.env.XAUTHORITY) {
-    const homeAuth = process.env.HOME ? path.join(process.env.HOME, ".Xauthority") : null;
+    const homeDir = process.env.HOME || (typeof os.homedir === "function" ? os.homedir() : "");
+    const homeAuth = homeDir ? path.join(homeDir, ".Xauthority") : null;
     if (homeAuth && fs.existsSync(homeAuth)) {
       process.env.XAUTHORITY = homeAuth;
     }
@@ -106,8 +110,15 @@ async function acquireTab() {
 }
 function releaseTab() {
   activeTabs--;
-  const next = waiters.shift();
-  if (next) next();
+  if (waiterHead < waiters.length) {
+    const next = waiters[waiterHead];
+    waiters[waiterHead++] = undefined;
+    if (waiterHead >= waiters.length) {
+      waiters.length = 0;
+      waiterHead = 0;
+    }
+    if (next) next();
+  }
 }
 
 async function onInterstitial(page) {
@@ -178,7 +189,28 @@ async function executeOnKeptPage(url, options) {
     await page.close().catch(() => {});
     throw new Error("kept page is on an interstitial again");
   }
-  const result = await page.evaluate(options.evaluateJs || "document.documentElement.outerHTML");
+  const evaluateCapMs = options.evaluateCapMs || Math.max(timeoutMs * 3, 25000);
+  let evalTimer;
+  let result;
+  try {
+    result = await Promise.race([
+      page.evaluate(options.evaluateJs || "document.documentElement.outerHTML"),
+      new Promise((_, reject) => {
+        evalTimer = setTimeout(
+          () => reject(new Error("kept page evaluate timed out after " + evaluateCapMs + "ms")),
+          evaluateCapMs
+        );
+      }),
+    ]);
+  } catch (err) {
+    if (err && /kept page evaluate timed out/.test(err.message || "")) {
+      keptPages.delete(url);
+      await page.close().catch(() => {});
+    }
+    throw err;
+  } finally {
+    if (evalTimer) clearTimeout(evalTimer);
+  }
   const session = await extractSessionHeaders(page, url);
   return {
     result: result,
@@ -295,4 +327,4 @@ async function close() {
   if (ctx) await ctx.close().catch(() => {});
 }
 
-module.exports = { execute, warmUp, resetKeptPages, close, getCookies, getUserAgent };
+module.exports = { execute, warmUp, resetKeptPages, close, getCookies, getUserAgent, resolveDisplay };

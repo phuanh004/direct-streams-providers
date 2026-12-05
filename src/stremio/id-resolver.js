@@ -11,15 +11,26 @@ const CINEMETA_URL = "https://v3-cinemeta.strem.io/meta";
 const WECOLLEGE_FIND = "https://db.wecollege.net/3/find";
 
 const imdbToTmdbCache = new Map();
+const inflight = new Map();
 const MAX_CACHE_SIZE = 500;
 const LOOKUP_TIMEOUT_MS = 2500;
 
-function setCache(imdbId, tmdbId) {
-  if (imdbToTmdbCache.size >= MAX_CACHE_SIZE) {
+function getCache(key) {
+  const hit = imdbToTmdbCache.get(key);
+  if (hit === undefined) return undefined;
+  imdbToTmdbCache.delete(key);
+  imdbToTmdbCache.set(key, hit);
+  return hit;
+}
+
+function setCache(key, tmdbId) {
+  if (imdbToTmdbCache.has(key)) {
+    imdbToTmdbCache.delete(key);
+  } else if (imdbToTmdbCache.size >= MAX_CACHE_SIZE) {
     const oldest = imdbToTmdbCache.keys().next().value;
     imdbToTmdbCache.delete(oldest);
   }
-  imdbToTmdbCache.set(imdbId, tmdbId);
+  imdbToTmdbCache.set(key, tmdbId);
 }
 
 // GET a JSON body within LOOKUP_TIMEOUT_MS; null on any failure (timeout, non-2xx, bad JSON).
@@ -82,22 +93,32 @@ async function resolveTmdbId(rawId, mediaType) {
     return null;
   }
 
-  // Check cache O(1)
-  const cached = imdbToTmdbCache.get(imdbId);
+  const stremioType = mediaType === "series" || mediaType === "tv" ? "series" : "movie";
+  const cacheKey = stremioType + ":" + imdbId;
+
+  // Check LRU cache O(1)
+  const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  const stremioType = mediaType === "series" || mediaType === "tv" ? "series" : "movie";
+  // Dedupe concurrent lookups (e.g. /stream and /subtitles arriving together)
+  const pending = inflight.get(cacheKey);
+  if (pending) return pending;
 
   // TMDB's own /find answers first: it is the authority on its ids. Cinemeta's moviedb_id can
   // point at a dead TMDB entry (tt5109280 "Raya and the Last Dragon" -> 508441 instead of
   // 527774), and every provider is keyed by the TMDB id, so a stale one empties them all.
   // Cinemeta stays as the fallback for when the TMDB proxy is down or has no match.
-  const tmdbId = (await findViaTmdb(imdbId, stremioType)) || (await findViaCinemeta(imdbId, stremioType));
-  if (tmdbId) {
-    setCache(imdbId, tmdbId);
-    return tmdbId;
-  }
-  return null;
+  const work = (async () => {
+    const tmdbId = (await findViaTmdb(imdbId, stremioType)) || (await findViaCinemeta(imdbId, stremioType));
+    if (tmdbId) {
+      setCache(cacheKey, tmdbId);
+      return tmdbId;
+    }
+    return null;
+  })().finally(() => inflight.delete(cacheKey));
+
+  inflight.set(cacheKey, work);
+  return work;
 }
 
 module.exports = { resolveTmdbId };

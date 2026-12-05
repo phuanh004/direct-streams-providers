@@ -66,21 +66,36 @@ function utf8decode(bytes) {
   const units = new Uint16Array(UTF8_CHUNK + 1); // +1: a surrogate pair may straddle the limit
   let k = 0;
   let i = 0;
-  while (i < bytes.length) {
+  const len = bytes.length;
+  while (i < len) {
     const c = bytes[i++];
     let cp;
     if (c < 0x80) {
       cp = c;
     } else if (c < 0xe0) {
-      cp = ((c & 31) << 6) | (bytes[i++] & 63);
+      if (i >= len) {
+        cp = 0xfffd;
+      } else {
+        cp = ((c & 31) << 6) | (bytes[i++] & 63);
+      }
     } else if (c < 0xf0) {
-      cp = ((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
+      if (i + 1 >= len) {
+        cp = 0xfffd;
+        i = len;
+      } else {
+        cp = ((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
+      }
     } else {
-      cp =
-        ((c & 7) << 18) |
-        ((bytes[i++] & 63) << 12) |
-        ((bytes[i++] & 63) << 6) |
-        (bytes[i++] & 63);
+      if (i + 2 >= len) {
+        cp = 0xfffd;
+        i = len;
+      } else {
+        cp =
+          ((c & 7) << 18) |
+          ((bytes[i++] & 63) << 12) |
+          ((bytes[i++] & 63) << 6) |
+          (bytes[i++] & 63);
+      }
     }
     if (cp > 0xffff) {
       cp -= 0x10000;
@@ -117,12 +132,16 @@ function initState(seed, mediaId) {
   return { S: S, used: used, acc: mix(0xa5a5a5a5 ^ n) >>> 0 };
 }
 
-function keystream(seed, mediaId, len) {
+// Single-pass in-place XOR with the mvm1 keystream: O(n) time, O(1) extra space beyond `data`
+// (eliminates the second n-byte Uint8Array). When `checkMagic` is true, verifies the 4-byte
+// "mvm1" header right after word 0 so a bad seed fails in O(1) instead of decrypting the whole buffer.
+function xorKeystreamInPlace(data, seed, mediaId, checkMagic) {
+  const len = data.length;
+  if (checkMagic && len < MAGIC.length) throw new Error("mvm1 magic mismatch");
   const st = initState(seed, mediaId);
   const S = st.S;
   const used = st.used;
   let acc = st.acc;
-  const out = new Uint8Array(len);
   let counter = 0;
   for (let e = 0; e < len; ) {
     const dd = acc % 61;
@@ -137,22 +156,28 @@ function keystream(seed, mediaId, len) {
     used[dd] = 1;
     const word = acc >>> 0;
     counter++;
-    out[e++] = 255 & word;
-    if (e < len) out[e++] = (word >>> 8) & 255;
-    if (e < len) out[e++] = (word >>> 16) & 255;
-    if (e < len) out[e++] = (word >>> 24) & 255;
+    data[e++] ^= 255 & word;
+    if (e < len) data[e++] ^= (word >>> 8) & 255;
+    if (e < len) data[e++] ^= (word >>> 16) & 255;
+    if (e < len) data[e++] ^= (word >>> 24) & 255;
+    if (checkMagic && counter === 1) {
+      if (data[0] !== MAGIC[0] || data[1] !== MAGIC[1] || data[2] !== MAGIC[2] || data[3] !== MAGIC[3]) {
+        throw new Error("mvm1 magic mismatch");
+      }
+    }
   }
-  return out;
+  return data;
+}
+
+function keystream(seed, mediaId, len) {
+  const out = new Uint8Array(len);
+  return xorKeystreamInPlace(out, seed, mediaId, false);
 }
 
 function decryptSources(payloadText, seed, mediaId) {
-  const cleanText = String(payloadText || "").replace(/^\s*"|"\s*$/g, "").trim();
-  const data = b64decode(cleanText);
-  const ks = keystream(seed, Number(mediaId), data.length);
-  for (let j = 0; j < data.length; j++) data[j] ^= ks[j];
-  for (let j = 0; j < MAGIC.length; j++) {
-    if (data[j] !== MAGIC[j]) throw new Error("mvm1 magic mismatch");
-  }
+  // b64decode already skips quotes, padding, and whitespace via B64_LOOKUP; no O(n) regex copy needed.
+  const data = b64decode(payloadText);
+  xorKeystreamInPlace(data, seed, Number(mediaId), true);
   return utf8decode(data.subarray(MAGIC.length));
 }
 

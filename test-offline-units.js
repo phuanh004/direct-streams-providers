@@ -3,9 +3,20 @@
  * and the Movy mvm1 byte codecs. Run: node test-offline-units.js
  */
 const assert = require("assert");
-const { qualityRank, sortByQuality, withTimeout, fetchWithTimeout, TtlCache } = require("./src/shared/provider-utils");
+const {
+  qualityRank,
+  sortByQuality,
+  withTimeout,
+  fetchWithTimeout,
+  TtlCache,
+  normalizeMediaType,
+  safeSleep,
+  allSettled,
+} = require("./src/shared/provider-utils");
 const { parseMasterPlaylist } = require("./src/shared/hls-master-playlist-parser");
 const { b64decode, utf8decode, keystream, decryptSources } = require("./src/movy/mvm1-byte-codecs");
+const { toIso6392 } = require("./src/stremio/languages");
+const { selectDownloadRows } = require("./src/7movies/index");
 
 async function run() {
   console.log("\n🧪 Offline unit tests\n");
@@ -129,6 +140,51 @@ async function run() {
   hang.closeAllConnections();
   await new Promise((r) => hang.close(r));
   console.log("✓ fetchWithTimeout aborts the socket at the deadline; degrades without AbortController");
+
+  // --- normalizeMediaType, safeSleep, allSettled
+  assert.strictEqual(normalizeMediaType("tv"), "tv");
+  assert.strictEqual(normalizeMediaType("series"), "tv");
+  assert.strictEqual(normalizeMediaType("SHOW"), "tv");
+  assert.strictEqual(normalizeMediaType("movie"), "movie");
+  assert.strictEqual(normalizeMediaType(""), "movie");
+  await safeSleep(0);
+  const settled = await allSettled([Promise.resolve(1), Promise.reject(new Error("x"))]);
+  assert.strictEqual(settled[0].status, "fulfilled");
+  assert.strictEqual(settled[0].value, 1);
+  assert.strictEqual(settled[1].status, "rejected");
+  console.log("✓ normalizeMediaType, safeSleep, allSettled");
+
+  // --- utf8decode truncated multi-byte tail must not throw or emit undefined/NaN
+  assert.strictEqual(utf8decode(new Uint8Array([0x41, 0xc3])), "A\ufffd");
+  assert.strictEqual(utf8decode(new Uint8Array([0x41, 0xe2, 0x82])), "A\ufffd");
+  assert.strictEqual(utf8decode(new Uint8Array([0x41, 0xf0, 0x9f, 0x98])), "A\ufffd");
+  assert.throws(() => decryptSources('""', "seed-abc", "1"), /magic mismatch/);
+  console.log("✓ utf8decode truncated tail safety & short mvm1 magic rejection");
+
+  // --- toIso6392 exact match, substring match, LRU memo
+  assert.strictEqual(toIso6392("English"), "eng");
+  assert.strictEqual(toIso6392("Vietnamese [SDH]"), "vie");
+  assert.strictEqual(toIso6392("vi"), "vie");
+  assert.strictEqual(toIso6392("jpn"), "jpn");
+  console.log("✓ toIso6392 exact, substring, and 2/3-letter normalization");
+
+  // --- selectDownloadRows: English preference, distinct quality cap, stream-friendly sizing
+  const picked = selectDownloadRows(
+    [
+      { quality: "2160p", bytes: 25e9, languages: ["English"], token: "big4k" },
+      { quality: "2160p", bytes: 14e9, languages: ["Hindi", "English"], token: "med4k" },
+      { quality: "1080p", bytes: 1e9, languages: ["Hindi"], token: "hi1080" },
+      { quality: "1080p", bytes: 2e9, languages: ["English"], token: "en1080" },
+      { quality: "720p", bytes: 8e8, languages: [], token: "720" },
+      { quality: "480p", bytes: 4e8, languages: ["English"], token: "480" },
+    ],
+    3
+  );
+  assert.deepStrictEqual(
+    picked.map((p) => `${p.quality}:${p.row.token}`),
+    ["4K:med4k", "1080p:en1080", "720p:720"]
+  );
+  console.log("✓ selectDownloadRows picks best 3 English-friendly stream-sized tiers");
 
   console.log("\n🎉 Offline unit tests passed\n");
 }

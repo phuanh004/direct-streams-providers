@@ -69,6 +69,28 @@ function withTimeout(promise, ms, label) {
   );
 }
 
+function normalizeMediaType(mediaType) {
+  const s = String(mediaType || "").trim().toLowerCase();
+  return s === "tv" || s === "series" || s === "show" ? "tv" : "movie";
+}
+
+function safeSleep(ms) {
+  if (typeof setTimeout !== "function" || !(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function allSettled(promises) {
+  if (typeof Promise.allSettled === "function") return Promise.allSettled(promises);
+  return Promise.all(
+    promises.map((p) =>
+      Promise.resolve(p).then(
+        (value) => ({ status: "fulfilled", value: value }),
+        (reason) => ({ status: "rejected", reason: reason })
+      )
+    )
+  );
+}
+
 /**
  * fetch() bounded by `ms`. Where the runtime has AbortController (Node 17.3+, browsers,
  * Workers) the request itself is aborted at the deadline, so a stalled upstream no longer
@@ -82,18 +104,38 @@ function withTimeout(promise, ms, label) {
  * cut a Nuvio request short; passing the signal is harmless there. The bound and the
  * socket release apply on Node (server.js, the Pi companion) and Workers.
  */
-function fetchWithTimeout(url, init, ms, label) {
+function fetchWithTimeout(url, init, ms, label, externalSignal) {
   if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
     return withTimeout(fetch(url, init), ms, label);
+  }
+  if (externalSignal && externalSignal.aborted) {
+    return Promise.reject(new Error((label || "Fetch") + " aborted"));
   }
   // One timer (withTimeout's): on its rejection the request is aborted, so callers still see
   // the labelled "<label> <ms>ms" error rather than a bare AbortError.
   const controller = new AbortController();
+  let onExternalAbort = null;
+  if (externalSignal && typeof externalSignal.addEventListener === "function") {
+    onExternalAbort = () => controller.abort();
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const cleanup = () => {
+    if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  };
   const opts = Object.assign({}, init || {}, { signal: controller.signal });
-  return withTimeout(fetch(url, opts), ms, label).catch((err) => {
-    controller.abort();
-    throw err;
-  });
+  return withTimeout(fetch(url, opts), ms, label).then(
+    (res) => {
+      cleanup();
+      return res;
+    },
+    (err) => {
+      cleanup();
+      controller.abort();
+      throw err;
+    }
+  );
 }
 
 /**
@@ -140,4 +182,14 @@ class TtlCache {
   }
 }
 
-module.exports = { QUALITY_ORDER, qualityRank, sortByQuality, withTimeout, fetchWithTimeout, TtlCache };
+module.exports = {
+  QUALITY_ORDER,
+  qualityRank,
+  sortByQuality,
+  withTimeout,
+  fetchWithTimeout,
+  TtlCache,
+  normalizeMediaType,
+  safeSleep,
+  allSettled,
+};

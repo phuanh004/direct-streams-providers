@@ -15,11 +15,22 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const MEDIA_UA = "okhttp/4.12.0";
 
-const { sortByQuality, fetchWithTimeout, TtlCache } = require("../shared/provider-utils");
+const {
+  sortByQuality,
+  fetchWithTimeout,
+  TtlCache,
+  normalizeMediaType,
+  safeSleep,
+  qualityRank,
+} = require("../shared/provider-utils");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
 
 const VIDLINK_API = "https://vidlink.pro/api/b";
 const ENC_API = "https://enc-dec.app/api/enc-vidlink";
+const SEVENMOVIES_ORIGIN = "https://7movies.ac";
+const DOWNLOAD_FALLBACK_MAX = 3;
+const DOWNLOAD_TIMEOUT_MS = 5000;
+const MIN_STREAM_BYTES = 150 * 1024 * 1024;
 
 const VIDLINK_HEADERS = {
   "User-Agent": UA,
@@ -55,12 +66,13 @@ const MAX_CACHE_SIZE = 100;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes (well inside CDN signature window)
 // A title with no sources is remembered briefly so a retrying client does not re-run the chain.
 const EMPTY_TTL_MS = 2 * 60 * 1000;
+const UNCERTAIN_EMPTY_TTL_MS = 30 * 1000;
 const REQUEST_TIMEOUT_MS = 4000;
 const encCache = new TtlCache(MAX_CACHE_SIZE, 6 * 60 * 60 * 1000);
 const streamCache = new TtlCache(MAX_CACHE_SIZE, CACHE_TTL_MS);
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return safeSleep(ms);
 }
 
 const RETRYABLE_STATUS = { 429: true, 492: true, 503: true };
@@ -224,13 +236,170 @@ async function expandPlaylist(playlistUrl, headers, subtitles, title) {
   }
 }
 
+// Pure: picks up to `maxCount` distinct-quality rows from 7movies.ac /api/downloads,
+// preferring English-compatible audio and stream-friendly file sizes per quality tier.
+function selectDownloadRows(rows, maxCount) {
+  const limit = maxCount || DOWNLOAD_FALLBACK_MAX;
+  if (!Array.isArray(rows) || !rows.length) return [];
+  const valid = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== "object") continue;
+    if (typeof r.token !== "string" || !r.token.trim() || !r.quality) continue;
+    valid.push(r);
+  }
+  if (!valid.length) return [];
+
+  const isEnglishFriendly = (r) => {
+    if (!Array.isArray(r.languages) || !r.languages.length) return true;
+    for (let i = 0; i < r.languages.length; i++) {
+      const l = String(r.languages[i] || "").trim().toLowerCase();
+      if (l === "en" || l.includes("english")) return true;
+    }
+    return false;
+  };
+  const enRows = valid.filter(isEnglishFriendly);
+  const pool = enRows.length ? enRows : valid;
+
+  const byQuality = new Map();
+  const betterForStream = (candidate, current) => {
+    const cb = Number(candidate.bytes) || 0;
+    const kb = Number(current.bytes) || 0;
+    const cOk = cb >= MIN_STREAM_BYTES;
+    const kOk = kb >= MIN_STREAM_BYTES;
+    if (cOk !== kOk) return cOk;
+    if (cb > 0 && kb > 0) return cb < kb;
+    return cb > 0 && kb <= 0;
+  };
+
+  for (let i = 0; i < pool.length; i++) {
+    const r = pool[i];
+    const q = qualityLabel(r.quality);
+    const prev = byQuality.get(q);
+    if (!prev || betterForStream(r, prev)) byQuality.set(q, r);
+  }
+
+  return Array.from(byQuality.entries())
+    .sort((a, b) => qualityRank(b[0]) - qualityRank(a[0]))
+    .slice(0, limit)
+    .map((entry) => ({ quality: entry[0], row: entry[1] }));
+}
+
+function fileContainerLabel(filename) {
+  const s = String(filename || "").toLowerCase();
+  if (/\.mp4(\?|$)/.test(s)) return "MP4";
+  if (/\.mkv(\?|$)/.test(s)) return "MKV";
+  return "Direct";
+}
+
+// Fallback for titles missing on VidLink (issue #4, e.g. Raya TMDB 527774).
+// Uses 7movies.ac's open JSON downloads API (pure fetch, QuickJS/Hermes safe).
+async function fetch7MoviesDownloadsFallback(cleanId, normType, season, episode) {
+  const referer = SEVENMOVIES_ORIGIN + "/" + normType + "/" + cleanId + "/watch";
+  const headers = {
+    "User-Agent": UA,
+    Referer: referer,
+    Accept: "application/json",
+  };
+  let qs = "type=" + normType + "&id=" + encodeURIComponent(cleanId);
+  if (normType === "tv") {
+    qs += "&season=" + (season || 1) + "&episode=" + (episode || 1);
+  }
+
+  let listRes;
+  try {
+    listRes = await fetchWithTimeout(
+      SEVENMOVIES_ORIGIN + "/api/downloads?" + qs,
+      { headers: headers },
+      DOWNLOAD_TIMEOUT_MS,
+      "7Movies downloads"
+    );
+  } catch (_) {
+    return { streams: [], uncertain: true };
+  }
+  if (listRes.status === 429 || listRes.status >= 500) {
+    return { streams: [], uncertain: true };
+  }
+  if (!listRes.ok) {
+    return { streams: [], uncertain: false };
+  }
+
+  let listJson;
+  try {
+    listJson = await listRes.json();
+  } catch (_) {
+    return { streams: [], uncertain: true };
+  }
+
+  const picks = selectDownloadRows(listJson && listJson.rows, DOWNLOAD_FALLBACK_MAX);
+  if (!picks.length) return { streams: [], uncertain: false };
+
+  const titlePrefix =
+    normType === "tv"
+      ? "S" + String(season || 1).padStart(2, "0") + "E" + String(episode || 1).padStart(2, "0")
+      : "Movie";
+  const streams = [];
+  let uncertain = false;
+
+  for (let i = 0; i < picks.length; i++) {
+    const q = picks[i].quality;
+    const row = picks[i].row;
+    let fileRes;
+    try {
+      fileRes = await fetchWithTimeout(
+        SEVENMOVIES_ORIGIN + "/api/downloads/file?t=" + encodeURIComponent(row.token),
+        { headers: headers },
+        DOWNLOAD_TIMEOUT_MS,
+        "7Movies download file"
+      );
+    } catch (_) {
+      uncertain = true;
+      continue;
+    }
+    if (fileRes.status === 429) {
+      uncertain = true;
+      break;
+    }
+    if (!fileRes.ok) continue;
+
+    let fileJson;
+    try {
+      fileJson = await fileRes.json();
+    } catch (_) {
+      continue;
+    }
+    const resolvedUrl = fileJson && typeof fileJson.url === "string" ? fileJson.url.trim() : "";
+    if (!/^https?:\/\//i.test(resolvedUrl)) continue;
+
+    const ext = fileContainerLabel(row.file);
+    const streamObj = {
+      name: "7Movies Direct - " + q,
+      title: titlePrefix + " - " + q + " " + ext + (row.size ? " (" + row.size + ")" : ""),
+      url: resolvedUrl,
+      quality: q,
+      headers: { "User-Agent": MEDIA_UA },
+      behaviorHints: {
+        notWebReady: true,
+        proxyHeaders: {
+          request: { "User-Agent": MEDIA_UA },
+        },
+      },
+      subtitles: [],
+    };
+    if (row.size) streamObj.size = row.size;
+    streams.push(streamObj);
+  }
+
+  return { streams: streams, uncertain: uncertain };
+}
+
 async function getStreams(tmdbId, mediaType, season, episode) {
   try {
     if (!tmdbId) return [];
     const cleanId = String(tmdbId).trim();
     if (!cleanId) return [];
 
-    const normType = mediaType === "tv" ? "tv" : "movie";
+    const normType = normalizeMediaType(mediaType);
     const s = normType === "tv" ? Math.max(1, parseInt(season, 10) || 1) : null;
     const ep = normType === "tv" ? Math.max(1, parseInt(episode, 10) || 1) : null;
     const cacheKey = normType === "tv" ? `${cleanId}:${s}:${ep}` : cleanId;
@@ -255,17 +424,28 @@ async function getStreams(tmdbId, mediaType, season, episode) {
       ? `${VIDLINK_API}/tv/${encHash}/${s}/${ep}`
       : `${VIDLINK_API}/movie/${encHash}`;
 
-    let data;
+    let data = null;
+    let vidlinkMissing = false;
     try {
       data = await fetchJson(apiUrl, VIDLINK_HEADERS);
     } catch (e) {
-      // A definitive HTTP answer (e.g. 404: title not on VidLink) is a miss worth remembering;
-      // timeouts and network errors are not, so the next request tries again.
-      if (/^HTTP \d+/.test(e.message || "")) streamCache.set(cacheKey, [], EMPTY_TTL_MS);
-      throw e;
+      if (/^HTTP 404\b/.test(e.message || "")) {
+        vidlinkMissing = true;
+      } else {
+        // A definitive non-404 HTTP answer (e.g. 400/403) is remembered briefly;
+        // timeouts and network errors are not, so the next request tries again.
+        if (/^HTTP \d+/.test(e.message || "")) streamCache.set(cacheKey, [], EMPTY_TTL_MS);
+        throw e;
+      }
     }
-    if (!data || !data.stream) {
-      streamCache.set(cacheKey, [], EMPTY_TTL_MS);
+    if (vidlinkMissing || !data || !data.stream) {
+      const fb = await fetch7MoviesDownloadsFallback(cleanId, normType, s, ep);
+      if (fb.streams.length) {
+        sortByQuality(fb.streams);
+        streamCache.set(cacheKey, fb.streams, CACHE_TTL_MS);
+        return fb.streams;
+      }
+      streamCache.set(cacheKey, [], fb.uncertain ? UNCERTAIN_EMPTY_TTL_MS : EMPTY_TTL_MS);
       return [];
     }
 
@@ -331,5 +511,5 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   }
 }
 
-module.exports = { getStreams };
+module.exports = { getStreams, selectDownloadRows, fetch7MoviesDownloadsFallback };
 

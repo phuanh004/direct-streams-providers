@@ -21,6 +21,7 @@ const MEDIA_UA = "okhttp/4.12.0";
 
 const SITE = "https://www.movy.sx";
 const API = "https://api.wecollege.net";
+const TMDB_META_API = "https://db.wecollege.net/3";
 const SUBS_API = "https://subtitles.vidy.st/search";
 
 const API_HEADERS = {
@@ -59,7 +60,14 @@ const MIN_BATCH_MS = 300;
 const DETAIL_WAIT_MS = 1500;
 
 const { decryptSources } = require("./mvm1-byte-codecs");
-const { sortByQuality, withTimeout, TtlCache } = require("../shared/provider-utils");
+const {
+  sortByQuality,
+  withTimeout,
+  fetchWithTimeout,
+  TtlCache,
+  normalizeMediaType,
+  allSettled,
+} = require("../shared/provider-utils");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
 
 /* ---------- Network helpers ---------- */
@@ -82,6 +90,7 @@ function buildQuery(params) {
 // Bounded LRU caches (the old seed Map grew by one entry per title, forever).
 const MAX_CACHE_SIZE = 100;
 const seedCache = new TtlCache(MAX_CACHE_SIZE, 30000);
+const detailCache = new TtlCache(MAX_CACHE_SIZE, 6 * 60 * 60 * 1000);
 // Stream URLs are signed for hours (s=s1.<expiry>), so 10 minutes is well inside the window.
 const STREAM_TTL_MS = 10 * 60 * 1000;
 // A title with no sources on any server is remembered briefly (it costs ~4 s to re-check).
@@ -90,10 +99,6 @@ const STREAM_TTL_MS = 10 * 60 * 1000;
 const EMPTY_TTL_MS = 2 * 60 * 1000;
 const UNCERTAIN_EMPTY_TTL_MS = 30 * 1000;
 const streamCache = new TtlCache(MAX_CACHE_SIZE, STREAM_TTL_MS);
-
-function isTimeout(result) {
-  return result.status === "rejected" && /timeout/i.test(String((result.reason && result.reason.message) || ""));
-}
 
 function httpError(what, status) {
   const err = new Error(what + " HTTP " + status);
@@ -110,9 +115,11 @@ function getSeed(mediaId, timeoutMs) {
   let pending = seedInflight.get(mediaId);
   if (!pending) {
     pending = (async () => {
-      const res = await timeout(
-        fetch(API + "/seed?mediaId=" + encodeURIComponent(mediaId), { headers: API_HEADERS }),
-        timeoutMs || REQUEST_TIMEOUT_MS
+      const res = await fetchWithTimeout(
+        API + "/seed?mediaId=" + encodeURIComponent(mediaId),
+        { headers: API_HEADERS },
+        timeoutMs || REQUEST_TIMEOUT_MS,
+        "Movy seed"
       );
       if (!res.ok) throw httpError("seed", res.status);
       const data = await res.json();
@@ -133,10 +140,10 @@ function reseed(mediaId, staleSeed, timeoutMs) {
 }
 
 // One attempt per server, like the site (retry 0); a 401 gets one retry with a fresh seed.
-async function fetchServerSources(server, params, mediaId, timeoutMs) {
+async function fetchServerSources(server, params, mediaId, timeoutMs, signal) {
   const attempt = async (seed) => {
     const url = API + "/" + server + "/sources?" + buildQuery(Object.assign({}, params, { enc: "2", seed: seed }));
-    const res = await timeout(fetch(url, { headers: API_HEADERS }), timeoutMs);
+    const res = await fetchWithTimeout(url, { headers: API_HEADERS }, timeoutMs, "Movy " + server, signal);
     if (!res.ok) throw httpError("sources", res.status);
     return JSON.parse(decryptSources(await res.text(), seed, mediaId));
   };
@@ -166,41 +173,90 @@ function siteParams(type, tmdbId, detail, season, episode) {
   };
 }
 
-async function fetchDetailParams(tmdbId, mediaType) {
+async function fetchDetailParams(tmdbId, mediaType, signal) {
+  const cacheKey = mediaType + ":" + tmdbId;
+  const cached = detailCache.get(cacheKey);
+  if (cached) return cached;
+
+  // Primary: lightweight 2 KB JSON from db.wecollege.net (same backend host as api.wecollege.net).
   try {
-    const res = await timeout(
-      fetch(SITE + "/" + mediaType + "/" + tmdbId, {
-        headers: { "User-Agent": BROWSER_UA },
-      }),
-      3000
+    const metaUrl =
+      TMDB_META_API + "/" + mediaType + "/" + encodeURIComponent(tmdbId) + "?append_to_response=external_ids";
+    const res = await fetchWithTimeout(
+      metaUrl,
+      { headers: { "User-Agent": BROWSER_UA, Accept: "application/json" } },
+      2000,
+      "Movy meta",
+      signal
+    );
+    if (res.ok) {
+      const d = await res.json();
+      if (d && typeof d === "object") {
+        const isTv = mediaType === "tv";
+        const rawTitle = isTv ? d.name || d.original_name : d.title || d.original_title;
+        const dateStr = String((isTv ? d.first_air_date : d.release_date) || "");
+        const yearMatch = /^(\d{4})/.exec(dateStr);
+        const imdb = (d.external_ids && d.external_ids.imdb_id) || d.imdb_id;
+        const totalSeasons = isTv
+          ? Number.isInteger(d.number_of_seasons)
+            ? d.number_of_seasons
+            : Array.isArray(d.seasons)
+              ? d.seasons.filter((st) => st && st.season_number > 0).length
+              : undefined
+          : undefined;
+        const out = {
+          title: rawTitle ? encodeURIComponent(String(rawTitle)) : undefined,
+          year: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
+          imdbId: imdb && /^tt\d+$/.test(imdb) ? imdb : undefined,
+          totalSeasons: totalSeasons,
+        };
+        if (out.title || out.imdbId) detailCache.set(cacheKey, out);
+        return out;
+      }
+    }
+  } catch (_) {
+    if (signal && signal.aborted) return {};
+  }
+
+  // Fallback: scrape __NEXT_DATA__ from movy.sx HTML if the JSON proxy is unavailable.
+  try {
+    const res = await fetchWithTimeout(
+      SITE + "/" + mediaType + "/" + tmdbId,
+      { headers: { "User-Agent": BROWSER_UA } },
+      2500,
+      "Movy html meta",
+      signal
     );
     if (!res.ok) return {};
     const html = await res.text();
-    const m = html.match(/__NEXT_DATA__[^>]*>(.*?)<\/script>/s);
+    const m = html.match(/__NEXT_DATA__[^>]*>([\s\S]*?)<\/script>/);
     if (!m) return {};
     const details = JSON.parse(m[1]).props.pageProps.details || {};
-    return {
+    const out = {
       title: details.title ? encodeURIComponent(details.title) : undefined,
       year: details.year,
       imdbId: details.imdbId,
-      totalSeasons: Array.isArray(details.seasons)
-        ? details.seasons.length
-        : undefined,
+      totalSeasons: Array.isArray(details.seasons) ? details.seasons.length : undefined,
     };
+    if (out.title || out.imdbId) detailCache.set(cacheKey, out);
+    return out;
   } catch (e) {
     return {};
   }
 }
 
-async function fetchSubtitles(tmdbId, mediaType, season, episode) {
+async function fetchSubtitles(tmdbId, mediaType, season, episode, signal) {
   try {
     let url = SUBS_API + "?id=" + encodeURIComponent(tmdbId);
     if (mediaType === "tv") {
       url += "&season=" + (season || 1) + "&episode=" + (episode || 1);
     }
-    const res = await timeout(
-      fetch(url, { headers: { "User-Agent": BROWSER_UA } }),
-      3000
+    const res = await fetchWithTimeout(
+      url,
+      { headers: { "User-Agent": BROWSER_UA } },
+      3000,
+      "Movy subs",
+      signal
     );
     if (!res.ok) return [];
     const list = await res.json();
@@ -249,6 +305,7 @@ function serverTitle(server) {
 // Results that arrive after the walk finished are ignored.
 function walkFallback(servers, ask, o) {
   return new Promise((resolve) => {
+    const hasTimers = typeof setTimeout === "function";
     let next = 0;
     let active = 0;
     let done = false;
@@ -256,7 +313,12 @@ function walkFallback(servers, ask, o) {
     const finish = () => {
       if (done) return;
       done = true;
-      if (grace) clearTimeout(grace);
+      if (grace && typeof clearTimeout === "function") clearTimeout(grace);
+      if (o.onFinish) {
+        try {
+          o.onFinish();
+        } catch (_) {}
+      }
       resolve();
     };
     const stopLaunching = () => o.hasStreams() || o.state.rateLimited;
@@ -275,12 +337,18 @@ function walkFallback(servers, ask, o) {
               if (done || !data) return;
               const had = o.hasStreams();
               o.collect(data, srv);
-              if (!had && o.hasStreams()) grace = setTimeout(finish, FOUND_GRACE_MS);
+              if (!had && o.hasStreams()) {
+                if (hasTimers) grace = setTimeout(finish, FOUND_GRACE_MS);
+                else finish();
+              }
             },
             (err) => {
               if (!done) o.noteFailure(err);
             }
           )
+          .catch((err) => {
+            if (!done) o.noteFailure(err);
+          })
           .then(() => {
             active--;
             if (done) return;
@@ -296,9 +364,9 @@ function walkFallback(servers, ask, o) {
 }
 
 // Relabels an "Auto" row from its master playlist (one bounded request to the media CDN).
-async function labelAutoRow(row, timeoutMs) {
+async function labelAutoRow(row, timeoutMs, signal) {
   try {
-    const res = await timeout(fetch(row.url, { headers: STREAM_HEADERS }), timeoutMs);
+    const res = await fetchWithTimeout(row.url, { headers: STREAM_HEADERS }, timeoutMs, "Movy master", signal);
     if (!res.ok) return;
     const variants = parseMasterPlaylist(await res.text(), row.url).filter((v) => v.height);
     if (!variants.length) return;
@@ -317,6 +385,16 @@ async function labelAutoRow(row, timeoutMs) {
 }
 
 async function getStreams(tmdbId, mediaType, season, episode, opts) {
+  const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
+  const lookupController = hasAbort ? new AbortController() : null;
+  const subsController = hasAbort ? new AbortController() : null;
+  let fallbackController = null;
+  const abortLookup = () => {
+    if (lookupController && !lookupController.signal.aborted) lookupController.abort();
+    if (subsController && !subsController.signal.aborted) subsController.abort();
+    if (fallbackController && !fallbackController.signal.aborted) fallbackController.abort();
+  };
+
   try {
     if (!tmdbId) return [];
     const cleanId = String(tmdbId).trim();
@@ -327,7 +405,7 @@ async function getStreams(tmdbId, mediaType, season, episode, opts) {
     const startedAt = Date.now();
     const left = () => budgetMs - (Date.now() - startedAt);
 
-    const type = mediaType === "tv" ? "tv" : "movie";
+    const type = normalizeMediaType(mediaType);
     const s = type === "tv" ? Math.max(1, parseInt(season, 10) || 1) : null;
     const ep = type === "tv" ? Math.max(1, parseInt(episode, 10) || 1) : null;
     const cacheKey = type + ":" + cleanId + ":" + s + ":" + ep;
@@ -336,18 +414,35 @@ async function getStreams(tmdbId, mediaType, season, episode, opts) {
     const cached = streamCache.get(cacheKey);
     if (cached) return cached;
 
-    // 1. Seed and detail page in parallel. No seed (e.g. 429 rate limit) -> ask no server at all.
-    const detailPromise = fetchDetailParams(cleanId, type);
-    // Subtitle search does not depend on the servers: start it now so it runs alongside the walk
-    // (live it took up to 2.5 s; started after the walk it added that to every lookup).
-    const subsPromise = fetchSubtitles(cleanId, type, s, ep).catch(() => []);
-    try {
-      await getSeed(cleanId, Math.min(requestTimeoutMs, left()));
-    } catch (e) {
-      streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
-      return [];
+    const lookupSignal = lookupController ? lookupController.signal : undefined;
+    const subsSignal = subsController ? subsController.signal : undefined;
+    // NuvioTV QuickJS has no setTimeout and a synchronous __native_fetch: kicking off
+    // detail + subtitles before /seed serialized 2.4s of blocking I/O before servers started.
+    const isSyncRuntime = typeof setTimeout !== "function";
+
+    let detail = {};
+    let subsPromise = null;
+    if (isSyncRuntime) {
+      try {
+        await getSeed(cleanId, Math.min(requestTimeoutMs, left()));
+      } catch (e) {
+        streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
+        return [];
+      }
+      detail = (await fetchDetailParams(cleanId, type).catch(() => ({}))) || {};
+    } else {
+      // 1. Seed, detail metadata, and subtitles in parallel on async runtimes.
+      const detailPromise = fetchDetailParams(cleanId, type, lookupSignal);
+      subsPromise = fetchSubtitles(cleanId, type, s, ep, subsSignal).catch(() => []);
+      try {
+        await getSeed(cleanId, Math.min(requestTimeoutMs, left()));
+      } catch (e) {
+        streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
+        return [];
+      }
+      detail =
+        (await timeout(detailPromise, Math.max(1, Math.min(DETAIL_WAIT_MS, left()))).catch(() => ({}))) || {};
     }
-    const detail = (await timeout(detailPromise, Math.max(1, Math.min(DETAIL_WAIT_MS, left()))).catch(() => ({}))) || {};
     const params = siteParams(type, cleanId, detail, s, ep);
 
     const streams = [];
@@ -428,17 +523,33 @@ async function getStreams(tmdbId, mediaType, season, episode, opts) {
       if (err && err.status === 429) state.rateLimited = true;
       if (/timeout/i.test(String((err && err.message) || ""))) state.sawTimeout = true;
     };
-    const primaryResults = await Promise.allSettled(
-      PRIMARY_SERVERS.map((srv) => fetchServerSources(srv, params, cleanId, Math.min(requestTimeoutMs, left())))
+    const primaryResults = await allSettled(
+      PRIMARY_SERVERS.map((srv) =>
+        fetchServerSources(srv, params, cleanId, Math.min(requestTimeoutMs, left()), lookupSignal)
+      )
     );
     primaryResults.forEach((res, i) => {
       if (res.status === "fulfilled" && res.value) collectSources(res.value, PRIMARY_SERVERS[i]);
       else noteFailure(res.reason);
     });
     if (!streams.length && !state.rateLimited) {
-      await walkFallback(FALLBACK_SERVERS, (srv, ms) => fetchServerSources(srv, params, cleanId, ms), {
-        left, requestTimeoutMs, collect: collectSources, hasStreams: () => streams.length > 0, noteFailure, state,
-      });
+      fallbackController = hasAbort ? new AbortController() : null;
+      const fbSignal = fallbackController ? fallbackController.signal : undefined;
+      await walkFallback(
+        FALLBACK_SERVERS,
+        (srv, ms) => fetchServerSources(srv, params, cleanId, ms, fbSignal),
+        {
+          left,
+          requestTimeoutMs,
+          collect: collectSources,
+          hasStreams: () => streams.length > 0,
+          noteFailure,
+          state,
+          onFinish: () => {
+            if (fallbackController && !fallbackController.signal.aborted) fallbackController.abort();
+          },
+        }
+      );
     }
     const sawTimeout = state.sawTimeout;
     const rateLimited = state.rateLimited;
@@ -447,7 +558,9 @@ async function getStreams(tmdbId, mediaType, season, episode, opts) {
     //    site). Read each once, bounded by the budget: one variant -> its height, several ->
     //    "Auto (up to X)"; unreadable -> stays "Auto".
     if (autoRows.length && left() > 200) {
-      await Promise.all(autoRows.map((row) => labelAutoRow(row, Math.min(MASTER_PEEK_MS, left()))));
+      await Promise.all(
+        autoRows.map((row) => labelAutoRow(row, Math.min(MASTER_PEEK_MS, left()), lookupSignal))
+      );
     }
 
     if (!streams.length) {
@@ -455,9 +568,13 @@ async function getStreams(tmdbId, mediaType, season, episode, opts) {
       return [];
     }
 
-    // 4. Attach subtitles: prioritize embedded payload subtitles
+    // 4. Attach subtitles: prioritize embedded payload subtitles (abort background fetch if unused).
     let subs = payloadSubs;
-    if (!subs.length) {
+    if (subs.length) {
+      if (subsController && !subsController.signal.aborted) subsController.abort();
+    } else if (isSyncRuntime) {
+      subs = await fetchSubtitles(cleanId, type, s, ep).catch(() => []);
+    } else {
       subs = await timeout(subsPromise, Math.max(1, Math.min(2500, left()))).catch(() => []);
     }
     for (const st of streams) st.subtitles = subs || [];
@@ -468,6 +585,8 @@ async function getStreams(tmdbId, mediaType, season, episode, opts) {
   } catch (e) {
     console.error("[Movy] " + (e && e.message ? e.message : e));
     return [];
+  } finally {
+    abortLookup();
   }
 }
 

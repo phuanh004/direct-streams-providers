@@ -280,7 +280,7 @@ footer a{color:inherit}
         <h3>Zero-server — use the GitHub manifest</h3>
         <p style="color:var(--muted)">7Movies + Movy run as plugins <em>inside</em> your player (QuickJS on the TV). There is nothing to host. Paste one URL into Nuvio and you're done — it syncs to the TV instantly.</p>
         <ol class="steps">
-          <li><div>On phone or computer, open <a href="https://nuvioapp.space/account" target="_blank" rel="noopener"><strong>nuvioapp.space/account</strong></a> → sign in → <strong>Plugins → Add plugin</strong>.</div></li>
+          <li><div>On phone or computer, open <a href="https://nuvio.tv/account" target="_blank" rel="noopener"><strong>nuvio.tv/account</strong></a> → sign in → <strong>Plugins → Add plugin</strong> (use <strong>Plugins</strong>, not Addons).</div></li>
           <li><div>Paste the manifest URL below → Save. Check the TV: the providers appear — that's your confirmation.</div></li>
           <li><div>On the TV, enable <strong>Settings → Content &amp; Discovery → Plugins → “Enable plugin providers globally”</strong> (sideloaded Nuvio build required — Play Store builds disable plugins).</div></li>
         </ol>
@@ -309,7 +309,7 @@ footer a{color:inherit}
     <div class="panel rv" id="spanel-lan">
       <ol class="steps">
         <li><div><strong>Run the server</strong> on the Pi / PC with the commands in Path B. Leave that terminal (or a pm2 / systemd service) running.</div></li>
-        <li><div><strong>Find its <span class="mono">.local</span> name</strong> — e.g. <span class="mono">raspberrypi.local</span> or your PC's hostname. A <span class="mono">.local</span> name survives DHCP changes; a raw IP silently breaks later.</div></li>
+        <li><div><strong>Find its <span class="mono">.local</span> name</strong> — e.g. <span class="mono">raspberrypi.local</span> or your PC's hostname. `.local` mDNS works natively on Android 12+ (verified on Onn 4K Plus / Android 14) and survives DHCP changes; on older Android TV boxes (&lt; 12), use a static LAN IP / DHCP reservation.</div></li>
         <li><div><strong>Give players this manifest</strong> (below). Every device on the same Wi-Fi can use the same URL.</div></li>
       </ol>
       <div class="codebox">http://&lt;companion-host&gt;.local:7070/manifest.json<button class="copybtn" data-copy="http://<companion-host>.local:7070/manifest.json">Copy</button></div>
@@ -323,9 +323,9 @@ footer a{color:inherit}
     </div>
     <div class="panel rv" id="spanel-vercel" hidden>
       <ol class="steps">
-        <li><div>Import the repo into Vercel — the same <span class="mono">server.js</span> deploys as the add-on server.</div></li>
-        <li><div>Use your deployment URL + <span class="mono">/manifest.json</span> in Nuvio / WuPlay / Stremio.</div></li>
-        <li><div>Re-deploy after updating the repo to pick up new provider builds.</div></li>
+        <li><div><strong>Docs / landing only:</strong> <span class="mono">vercel.json</span> deploys the static <span class="mono">landing/</span> guide — it does <em>not</em> serve <span class="mono">/manifest.json</span> or the Stremio add-on API.</div></li>
+        <li><div>For serverless Stremio add-on hosting, deploy <span class="mono">worker.js</span> on <strong>Cloudflare Workers</strong> (tab above).</div></li>
+        <li><div>For full FlyStream support (with challenge browser), run <span class="mono">node server.js</span> on your Pi or home PC.</div></li>
       </ol>
     </div>
     <div class="panel rv" id="spanel-test" hidden>
@@ -387,7 +387,7 @@ footer a{color:inherit}
       <article class="tl"><div class="t">ANYTIME — PHONE</div><h4>Find it on the bus</h4><p>Browse on your phone, open the title, check which provider has it and at what quality. Nothing to download — you're just scouting.</p></article>
       <article class="tl"><div class="t">EVENING — TV</div><h4>Play it on the big screen</h4><p>Open the same title in Nuvio on TV. Pick <strong>Movy 2160p</strong> for the film, <strong>7Movies 1080p</strong> if the Wi-Fi is busy. Subtitles are already in the list — pick yours and play.</p></article>
       <article class="tl"><div class="t">IN THE FILM — ANY SCREEN</div><h4>Choose like a regular</h4><p>Higher isn't always better: 1080p MP4 starts fastest and seeks cleanly; 4K HLS shines on a wired / strong-Wi-Fi TV. If one provider stalls, back out and take the same title from the other — that's why there are three.</p></article>
-      <article class="tl"><div class="t">TRAVEL — TABLET / LAPTOP</div><h4>Take it with you</h4><p>Path A travels free — the GitHub manifest works anywhere. Path B LAN manifests only work at home; away from home use Path A, or your Cloudflare / Vercel deployment.</p></article>
+      <article class="tl"><div class="t">TRAVEL — TABLET / LAPTOP</div><h4>Take it with you</h4><p>Path A travels free — the GitHub manifest works anywhere. Path B LAN manifests only work at home; away from home use Path A, or your Cloudflare Workers deployment.</p></article>
     </div>
 
     <div class="paths rv" style="margin-top:14px">
@@ -399,16 +399,16 @@ footer a{color:inherit}
   <!-- FAQ -->
   <section>
     <div class="sec-head rv"><div><div class="num">06 — ANSWERS</div><h2>Before<br><em>you ask.</em></h2></div><p></p></div>
-    <details class="rv"><summary>Do I need an account or API key?</summary><p>No provider account or API key for the streams — just the manifest URL for 7Movies and Movy. The recommended Nuvio install uses your Nuvio sign-in at nuvioapp.space only to sync the plugin to your TV (or use the in-app TV method). FlyStream additionally needs your companion server running.</p></details>
+    <details class="rv"><summary>Do I need an account or API key?</summary><p>No provider account or API key for the streams — just the manifest URL for 7Movies and Movy. The recommended Nuvio install uses your Nuvio sign-in at nuvio.tv only to sync the plugin to your TV (or use the in-app TV method). FlyStream additionally needs your companion server running.</p></details>
     <details class="rv"><summary>Do I need the server at all?</summary><p>Only for FlyStream, WuPlay, and Stremio add-on mode. For Nuvio with 7Movies + Movy, Path A (GitHub manifest) needs no server — the scrapers run on the TV itself.</p></details>
     <details class="rv"><summary>What changed in this redesign?</summary><p>Rebuilt with <a href="https://github.com/leonxlnx/taste-skill" target="_blank" rel="noopener">Taste Skill</a> discipline — one design system, type-led layout, one idea per screen, motion that explains the product — and Awwwards 2026 patterns: oversized grotesk type with a serif-italic counter-voice, an index-style provider list, a live simulator instead of a static diagram, and a full server + daily-use playbook. Norman's conceptual model still opens the page; Huashu's anti-template rule still bans filler.</p></details>
-    <details class="rv"><summary>Where's the code?</summary><p><a href="https://github.com/phuanh004/direct-streams-providers" target="_blank" rel="noopener">github.com/phuanh004/direct-streams-providers</a> — MIT. Providers in <span class="mono">providers/</span>, server in <span class="mono">server.js</span> / <span class="mono">worker.js</span>, build via <span class="mono">build.js</span>.</p></details>
+    <details class="rv"><summary>Where's the code?</summary><p><a href="https://github.com/phuanh004/direct-streams-providers" target="_blank" rel="noopener">github.com/phuanh004/direct-streams-providers</a> — GPL-3.0. Providers in <span class="mono">providers/</span>, server in <span class="mono">server.js</span> / <span class="mono">worker.js</span>, build via <span class="mono">build.js</span>.</p></details>
   </section>
 
   <footer class="rv">
     <div class="mono" style="font-size:11px;letter-spacing:.1em;opacity:.7">SET IT UP ONCE —</div>
     <h2>Play tonight,<br>on any screen.</h2>
-    <p style="max-width:560px;opacity:.85">Direct Streams Providers v1.0.14 · MIT · Verified live on onn. 4K Plus / Android TV — Amlogic hardware decoder, zero buffer stalls in the README test.</p>
+    <p style="max-width:560px;opacity:.85">Direct Streams Providers v1.0.15 · GPL-3.0 · Verified live on onn. 4K Plus / Android TV — Amlogic hardware decoder, zero buffer stalls in the README test.</p>
     <p><a href="https://github.com/phuanh004/direct-streams-providers" target="_blank" rel="noopener">Repo ↗</a> &nbsp;·&nbsp; <a href="#server">Server setup</a> &nbsp;·&nbsp; <a href="#daily">Daily use</a> &nbsp;·&nbsp; <a href="https://github.com/leonxlnx/taste-skill" target="_blank" rel="noopener">Taste Skill ↗</a></p>
   </footer>
 </div>
@@ -452,7 +452,7 @@ footer a{color:inherit}
   // devices
   var devData={
     tv:{h:'TV — where it all lands',b:'<ol class="steps"><li><div><strong>Open Nuvio / WuPlay</strong> and pick the title. Providers you added once appear as stream rows under it.</div></li><li><div><strong>Pick quality by room, not ego:</strong> Movy 2160p for the main TV on strong Wi-Fi; 7Movies 1080p for sticks and busy networks.</div></li><li><div><strong>Set subtitles once per title</strong> — tracks travel with the stream (8–11 on most titles).</div></li><li><div><strong>If it buffers:</strong> drop one quality step before blaming the provider — HLS adapts, MP4 starts fastest.</div></li></ol>'},
-    phone:{h:'Phone — discover & control',b:'<ol class="steps"><li><div><strong>Manage everything here:</strong> add / remove plugins at <span class="mono">nuvioapp.space/account</span> — changes sync to the TV instantly, no remote-typing.</div></li><li><div><strong>Scout during the day:</strong> check a title exists and which provider carries it in 4K before movie night.</div></li><li><div><strong>WuPlay config lives here too</strong> — scan the TV QR to open config.wuplay.app and edit add-ons from the couch.</div></li></ol>'},
+    phone:{h:'Phone — discover & control',b:'<ol class="steps"><li><div><strong>Manage everything here:</strong> add / remove plugins at <span class="mono">nuvio.tv/account</span> — changes sync to the TV instantly, no remote-typing.</div></li><li><div><strong>Scout during the day:</strong> check a title exists and which provider carries it in 4K before movie night.</div></li><li><div><strong>WuPlay config lives here too</strong> — scan the TV QR to open config.wuplay.app and edit add-ons from the couch.</div></li></ol>'},
     tablet:{h:'Tablet — the flexible screen',b:'<ol class="steps"><li><div><strong>Same apps, same manifest:</strong> install Nuvio / Stremio, add the Path A manifest, and your providers are identical to the TV.</div></li><li><div><strong>Best for travel & second rooms</strong> — Path A works on any network; the home LAN manifest does not leave the house.</div></li><li><div><strong>Downloads are not part of this system</strong> — streams are direct and live; plan on Wi-Fi wherever you watch.</div></li></ol>'},
     desk:{h:'Laptop — host & workshop',b:'<ol class="steps"><li><div><strong>Run the companion here if you have no Pi:</strong> <span class="mono">npm run serve</span> on :7070 while you watch FlyStream / Stremio titles.</div></li><li><div><strong>Update ritual:</strong> <span class="mono">git pull → npm run build → restart server</span>. Run <span class="mono">npm run test:offline</span> before movie night, not during.</div></li><li><div><strong>Watch here too</strong> via Stremio with the <span class="mono">stremio://</span> manifest — same streams, same subtitles.</div></li></ol>'}
   };

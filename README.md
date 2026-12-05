@@ -1,7 +1,7 @@
 # Direct Streams Providers
 
-[![Version](https://img.shields.io/badge/version-1.0.14-blue.svg)](manifest.json)
-[![Platform](https://img.shields.io/badge/platform-Nuvio%20%7C%20WuPlay%20%7C%20Stremio-green.svg)](https://nuvioapp.space)
+[![Version](https://img.shields.io/badge/version-1.0.15-blue.svg)](manifest.json)
+[![Platform](https://img.shields.io/badge/platform-Nuvio%20%7C%20WuPlay%20%7C%20Stremio-green.svg)](https://nuvio.tv)
 [![Playback Verified](https://img.shields.io/badge/playback-verified%20live%20✅-brightgreen.svg)](docs/assets/movy_playback_osd.png)
 
 A high-performance, low-memory direct video streaming suite that provides fast, account-free streams for **Nuvio**, **WuPlay**, and **Stremio**.
@@ -17,7 +17,7 @@ Currently includes **7movies.ac**, **movy.sx** and **flystream.net**. All scrape
    - Installable directly via manifest URL below.
 2. **WuPlay & Stremio (Android TV, Desktop, Web)**:
    - Compatible with the Stremio Addon Protocol (`/manifest.json`, `/stream/{type}/{id}.json`).
-   - Self-hostable locally or deployable to Cloudflare Workers / Vercel.
+   - Self-hostable locally (`node server.js`) or deployable to Cloudflare Workers (`worker.js`). (Vercel hosts the static `landing/` docs page only.)
 
 ---
 
@@ -34,7 +34,7 @@ Tested and verified live on **onn. 4K Plus Streaming (Android TV)** running Nuvi
 
 ## Providers
 
-- **7Movies** — resolves 7movies.ac's VidLink upstream: direct MP4, 360p–1080p, with captions.
+- **7Movies** — resolves 7movies.ac's VidLink upstream (direct MP4/HLS, 360p–4K, with captions) and automatically falls back to 7movies.ac's `/api/downloads` direct MKV/MP4 resolver for titles VidLink lacks (e.g. Raya and the Last Dragon).
 - **Movy** — resolves movy.sx's stream API (api.wecollege.net). Custom seed handshake ("mvm1") decrypted using 100% pure ECMAScript byte codecs (QuickJS/Hermes safe). Direct HLS up to 2160p (4K) with subtitle tracks. Asks the site's 13 original-audio servers in the site's order (Miami + Boise first, then a sliding window of 3), so titles only the fallback servers carry (e.g. Reno 900p) are found too. See [Movy server fallback](docs/movy-server-fallback.md).
 - **FlyStream** — resolves flystream.net's JSON stream API (`/api/streams`), ported from the hostreamio Dart `FlyStreamScraper`: title/year/IMDb looked up from the TMDB id, one row per HLS quality plus an **Auto** row (sources tagged `S1`, `S2`, …), with the challenge-browser session cookies forwarded to ExoPlayer (`reauth=session`). Needs the self-hosted companion (a Raspberry Pi or any Linux box running `server.js`). See [FlyStream Companion Guide](docs/flystream-companion.md).
 
@@ -83,10 +83,12 @@ Tested and verified live on **onn. 4K Plus Streaming (Android TV)** running Nuvi
 https://raw.githubusercontent.com/phuanh004/direct-streams-providers/refs/heads/main/manifest.json
 ```
 
-> **FlyStream on Nuvio** needs the companion: install the repository from the companion instead, e.g. `http://<companion-host>.local:7070/manifest.json`. The companion address is injected into `providers/flystream.js` when the server serves it, so the GitHub copy has none and FlyStream returns no streams there. Prefer the `.local` hostname over an IP: a DHCP change silently breaks an IP-pinned repository.
+> **Plugins vs Addons:** Paste the GitHub raw `manifest.json` URL under **Settings → Plugins** (NOT **Settings → Addons**). Only the self-hosted/Workers server `/manifest.json` implements the Stremio Addon protocol (and works in both Addons and Plugins).
+>
+> **FlyStream on Nuvio** needs the companion: install the repository from the companion instead, e.g. `http://<companion-host>.local:7070/manifest.json`. The companion address is injected into `providers/flystream.js` when the server serves it, so the GitHub copy has none and FlyStream returns no streams there. `.local` mDNS resolves natively on Android 12+ (verified on Onn 4K Plus / Android 14); on older Android TV boxes (< Android 12), use a static LAN IP / DHCP reservation instead.
 
 ### Method 1: Remote Install via Web Dashboard (Recommended)
-1. On your phone or computer, visit [nuvioapp.space/account](https://nuvioapp.space/account) and sign in.
+1. On your phone or computer, visit [nuvio.tv/account](https://nuvio.tv/account) and sign in.
 2. Navigate to **Plugins** → **Add plugin**.
 3. Paste the manifest URL above and save.
 4. The provider syncs to your TV immediately.

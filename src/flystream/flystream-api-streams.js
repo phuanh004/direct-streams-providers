@@ -136,6 +136,9 @@ function mapApiStreams(data, fallbackTitle, session) {
 
 // Browser path bound: meta lookup (2 s) + this stays under the router's 9 s deadline.
 const BROWSER_API_TIMEOUT_MS = 6500;
+// Hard ceiling for the in-page fetch so late-fill caching still works past 6.5 s without
+// letting permanently stalled sockets leak inside the kept browser tab.
+const BROWSER_HARD_TIMEOUT_MS = 25000;
 
 function hostChallengeBrowser() {
   return typeof challengeBrowser !== "undefined" &&
@@ -150,13 +153,18 @@ function hostChallengeBrowser() {
 const BROWSER_ORIGIN_PAGE = API_BASE + "/robots.txt";
 
 // In-page fetch, as the site's own scripts call the API (a top-level navigation to the API URL
-// is refused with 403). Returns a JSON string { status, body } to the host.
-function inPageFetchJs(path) {
+// is refused with 403). Bounded by an in-page AbortController hard ceiling so stalled sockets
+// cannot linger forever in the kept tab. Returns a JSON string { status, body } to the host.
+function inPageFetchJs(path, hardTimeoutMs) {
+  const cap = Number(hardTimeoutMs) || BROWSER_HARD_TIMEOUT_MS;
   return (
-    "(async () => { const r = await fetch(" +
+    "(async () => { const ac = typeof AbortController === 'function' ? new AbortController() : null;" +
+    " const t = ac ? setTimeout(() => ac.abort(), " + cap + ") : null;" +
+    " try { const r = await fetch(" +
     JSON.stringify(path) +
-    ", { headers: { Accept: 'application/json' }, credentials: 'same-origin' });" +
-    " return JSON.stringify({ status: r.status, body: await r.text() }); })()"
+    ", { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal: ac ? ac.signal : undefined });" +
+    " return JSON.stringify({ status: r.status, body: await r.text() }); }" +
+    " finally { if (t) clearTimeout(t); } })()"
   );
 }
 
@@ -177,9 +185,15 @@ async function parseBrowserResult(cb, r, title) {
 // (Measured on the Pi: uncached API answers take 1-6 s, so some calls overrun the budget.)
 async function fetchViaHostBrowser(cb, url, title, timeoutMs) {
   const budget = timeoutMs || BROWSER_API_TIMEOUT_MS;
+  const hardCap = Math.max(budget * 3, BROWSER_HARD_TIMEOUT_MS);
   const work = Promise.resolve()
     .then(() =>
-      cb.execute(BROWSER_ORIGIN_PAGE, { reuse: true, evaluateJs: inPageFetchJs(url.slice(API_BASE.length)), timeoutMs: budget })
+      cb.execute(BROWSER_ORIGIN_PAGE, {
+        reuse: true,
+        evaluateJs: inPageFetchJs(url.slice(API_BASE.length), hardCap),
+        timeoutMs: budget,
+        evaluateCapMs: hardCap,
+      })
     )
     .then((r) => parseBrowserResult(cb, r, title));
   try {

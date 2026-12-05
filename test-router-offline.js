@@ -192,6 +192,45 @@ async function run() {
   void buildVariantUrl;
   console.log("✓ variant playlist route: allowlist + no injection; /stream resolves variant URLs to its base");
 
+  // 12. Subtitle proxy: SSRF private/local host refusal & streaming chunked MAX_SUB_BYTES abort
+  for (const ssrfUrl of [
+    "http://127.0.0.1:7070/manifest.json",
+    "http://localhost/secret",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://mybox.local:7070/manifest.json",
+  ]) {
+    const r = await route("/subtitles/file.srt", { url: ssrfUrl }, "http://h");
+    assert.strictEqual(r.status, 400, "SSRF host must be refused: " + ssrfUrl);
+  }
+  const realFetch = global.fetch;
+  let chunksPulled = 0;
+  let streamCancelled = false;
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null }, // chunked: no Content-Length header
+    body: {
+      getReader() {
+        return {
+          async read() {
+            chunksPulled++;
+            return { done: false, value: new Uint8Array(600 * 1024) };
+          },
+          async cancel() {
+            streamCancelled = true;
+          },
+          releaseLock() {},
+        };
+      },
+    },
+  });
+  const bigRes = await route("/subtitles/file.srt", { url: "https://subs.example.com/huge.srt" }, "http://h");
+  global.fetch = realFetch;
+  assert.strictEqual(bigRes.status, 413, "oversized chunked subtitle must return 413");
+  assert(chunksPulled <= 4, `streaming cap must abort early (pulled ${chunksPulled} chunks)`);
+  assert.strictEqual(streamCancelled, true, "reader.cancel() must be called on oversize abort");
+  console.log(`✓ subtitle proxy: SSRF hosts refused (400); chunked oversize aborted at ${chunksPulled} chunks (413)`);
+
   console.log("\n🎉 Offline router tests passed\n");
   process.exit(0); // the stub flystream promise never settles
 }

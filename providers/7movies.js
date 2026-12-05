@@ -47,7 +47,7 @@ var require_provider_utils = __commonJS({
       [1440, 5],
       [2160, 6]
     ];
-    function qualityRank(quality) {
+    function qualityRank2(quality) {
       if (Object.prototype.hasOwnProperty.call(QUALITY_ORDER, quality))
         return QUALITY_ORDER[quality];
       const m = /^(\d{3,4})p$/.exec(String(quality));
@@ -63,7 +63,7 @@ var require_provider_utils = __commonJS({
       return -2;
     }
     function sortByQuality2(streams) {
-      return streams.sort((a, b) => qualityRank(b.quality) - qualityRank(a.quality));
+      return streams.sort((a, b) => qualityRank2(b.quality) - qualityRank2(a.quality));
     }
     function withTimeout(promise, ms, label) {
       if (typeof setTimeout !== "function")
@@ -85,16 +85,57 @@ var require_provider_utils = __commonJS({
         }
       );
     }
-    function fetchWithTimeout2(url, init, ms, label) {
+    function normalizeMediaType2(mediaType) {
+      const s = String(mediaType || "").trim().toLowerCase();
+      return s === "tv" || s === "series" || s === "show" ? "tv" : "movie";
+    }
+    function safeSleep2(ms) {
+      if (typeof setTimeout !== "function" || !(ms > 0))
+        return Promise.resolve();
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    function allSettled(promises) {
+      if (typeof Promise.allSettled === "function")
+        return Promise.allSettled(promises);
+      return Promise.all(
+        promises.map(
+          (p) => Promise.resolve(p).then(
+            (value) => ({ status: "fulfilled", value }),
+            (reason) => ({ status: "rejected", reason })
+          )
+        )
+      );
+    }
+    function fetchWithTimeout2(url, init, ms, label, externalSignal) {
       if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
         return withTimeout(fetch(url, init), ms, label);
       }
+      if (externalSignal && externalSignal.aborted) {
+        return Promise.reject(new Error((label || "Fetch") + " aborted"));
+      }
       const controller = new AbortController();
+      let onExternalAbort = null;
+      if (externalSignal && typeof externalSignal.addEventListener === "function") {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      const cleanup = () => {
+        if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+      };
       const opts = Object.assign({}, init || {}, { signal: controller.signal });
-      return withTimeout(fetch(url, opts), ms, label).catch((err) => {
-        controller.abort();
-        throw err;
-      });
+      return withTimeout(fetch(url, opts), ms, label).then(
+        (res) => {
+          cleanup();
+          return res;
+        },
+        (err) => {
+          cleanup();
+          controller.abort();
+          throw err;
+        }
+      );
     }
     var TtlCache2 = class {
       constructor(limit, defaultTtlMs) {
@@ -131,7 +172,17 @@ var require_provider_utils = __commonJS({
         return this.map.size;
       }
     };
-    module2.exports = { QUALITY_ORDER, qualityRank, sortByQuality: sortByQuality2, withTimeout, fetchWithTimeout: fetchWithTimeout2, TtlCache: TtlCache2 };
+    module2.exports = {
+      QUALITY_ORDER,
+      qualityRank: qualityRank2,
+      sortByQuality: sortByQuality2,
+      withTimeout,
+      fetchWithTimeout: fetchWithTimeout2,
+      TtlCache: TtlCache2,
+      normalizeMediaType: normalizeMediaType2,
+      safeSleep: safeSleep2,
+      allSettled
+    };
   }
 });
 
@@ -173,10 +224,21 @@ var require_hls_master_playlist_parser = __commonJS({
 // src/7movies/index.js
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 var MEDIA_UA = "okhttp/4.12.0";
-var { sortByQuality, fetchWithTimeout, TtlCache } = require_provider_utils();
+var {
+  sortByQuality,
+  fetchWithTimeout,
+  TtlCache,
+  normalizeMediaType,
+  safeSleep,
+  qualityRank
+} = require_provider_utils();
 var { parseMasterPlaylist } = require_hls_master_playlist_parser();
 var VIDLINK_API = "https://vidlink.pro/api/b";
 var ENC_API = "https://enc-dec.app/api/enc-vidlink";
+var SEVENMOVIES_ORIGIN = "https://7movies.ac";
+var DOWNLOAD_FALLBACK_MAX = 3;
+var DOWNLOAD_TIMEOUT_MS = 5e3;
+var MIN_STREAM_BYTES = 150 * 1024 * 1024;
 var VIDLINK_HEADERS = {
   "User-Agent": UA,
   Referer: "https://vidlink.pro/",
@@ -207,11 +269,12 @@ var LANG_CODES = {
 var MAX_CACHE_SIZE = 100;
 var CACHE_TTL_MS = 10 * 60 * 1e3;
 var EMPTY_TTL_MS = 2 * 60 * 1e3;
+var UNCERTAIN_EMPTY_TTL_MS = 30 * 1e3;
 var REQUEST_TIMEOUT_MS = 4e3;
 var encCache = new TtlCache(MAX_CACHE_SIZE, 6 * 60 * 60 * 1e3);
 var streamCache = new TtlCache(MAX_CACHE_SIZE, CACHE_TTL_MS);
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return safeSleep(ms);
 }
 var RETRYABLE_STATUS = { 429: true, 492: true, 503: true };
 function fetchWithRetry(url, headers, retries = 2, baseDelay = 600) {
@@ -371,6 +434,155 @@ function expandPlaylist(playlistUrl, headers, subtitles, title) {
     }
   });
 }
+function selectDownloadRows(rows, maxCount) {
+  const limit = maxCount || DOWNLOAD_FALLBACK_MAX;
+  if (!Array.isArray(rows) || !rows.length)
+    return [];
+  const valid = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== "object")
+      continue;
+    if (typeof r.token !== "string" || !r.token.trim() || !r.quality)
+      continue;
+    valid.push(r);
+  }
+  if (!valid.length)
+    return [];
+  const isEnglishFriendly = (r) => {
+    if (!Array.isArray(r.languages) || !r.languages.length)
+      return true;
+    for (let i = 0; i < r.languages.length; i++) {
+      const l = String(r.languages[i] || "").trim().toLowerCase();
+      if (l === "en" || l.includes("english"))
+        return true;
+    }
+    return false;
+  };
+  const enRows = valid.filter(isEnglishFriendly);
+  const pool = enRows.length ? enRows : valid;
+  const byQuality = /* @__PURE__ */ new Map();
+  const betterForStream = (candidate, current) => {
+    const cb = Number(candidate.bytes) || 0;
+    const kb = Number(current.bytes) || 0;
+    const cOk = cb >= MIN_STREAM_BYTES;
+    const kOk = kb >= MIN_STREAM_BYTES;
+    if (cOk !== kOk)
+      return cOk;
+    if (cb > 0 && kb > 0)
+      return cb < kb;
+    return cb > 0 && kb <= 0;
+  };
+  for (let i = 0; i < pool.length; i++) {
+    const r = pool[i];
+    const q = qualityLabel(r.quality);
+    const prev = byQuality.get(q);
+    if (!prev || betterForStream(r, prev))
+      byQuality.set(q, r);
+  }
+  return Array.from(byQuality.entries()).sort((a, b) => qualityRank(b[0]) - qualityRank(a[0])).slice(0, limit).map((entry) => ({ quality: entry[0], row: entry[1] }));
+}
+function fileContainerLabel(filename) {
+  const s = String(filename || "").toLowerCase();
+  if (/\.mp4(\?|$)/.test(s))
+    return "MP4";
+  if (/\.mkv(\?|$)/.test(s))
+    return "MKV";
+  return "Direct";
+}
+function fetch7MoviesDownloadsFallback(cleanId, normType, season, episode) {
+  return __async(this, null, function* () {
+    const referer = SEVENMOVIES_ORIGIN + "/" + normType + "/" + cleanId + "/watch";
+    const headers = {
+      "User-Agent": UA,
+      Referer: referer,
+      Accept: "application/json"
+    };
+    let qs = "type=" + normType + "&id=" + encodeURIComponent(cleanId);
+    if (normType === "tv") {
+      qs += "&season=" + (season || 1) + "&episode=" + (episode || 1);
+    }
+    let listRes;
+    try {
+      listRes = yield fetchWithTimeout(
+        SEVENMOVIES_ORIGIN + "/api/downloads?" + qs,
+        { headers },
+        DOWNLOAD_TIMEOUT_MS,
+        "7Movies downloads"
+      );
+    } catch (_) {
+      return { streams: [], uncertain: true };
+    }
+    if (listRes.status === 429 || listRes.status >= 500) {
+      return { streams: [], uncertain: true };
+    }
+    if (!listRes.ok) {
+      return { streams: [], uncertain: false };
+    }
+    let listJson;
+    try {
+      listJson = yield listRes.json();
+    } catch (_) {
+      return { streams: [], uncertain: true };
+    }
+    const picks = selectDownloadRows(listJson && listJson.rows, DOWNLOAD_FALLBACK_MAX);
+    if (!picks.length)
+      return { streams: [], uncertain: false };
+    const titlePrefix = normType === "tv" ? "S" + String(season || 1).padStart(2, "0") + "E" + String(episode || 1).padStart(2, "0") : "Movie";
+    const streams = [];
+    let uncertain = false;
+    for (let i = 0; i < picks.length; i++) {
+      const q = picks[i].quality;
+      const row = picks[i].row;
+      let fileRes;
+      try {
+        fileRes = yield fetchWithTimeout(
+          SEVENMOVIES_ORIGIN + "/api/downloads/file?t=" + encodeURIComponent(row.token),
+          { headers },
+          DOWNLOAD_TIMEOUT_MS,
+          "7Movies download file"
+        );
+      } catch (_) {
+        uncertain = true;
+        continue;
+      }
+      if (fileRes.status === 429) {
+        uncertain = true;
+        break;
+      }
+      if (!fileRes.ok)
+        continue;
+      let fileJson;
+      try {
+        fileJson = yield fileRes.json();
+      } catch (_) {
+        continue;
+      }
+      const resolvedUrl = fileJson && typeof fileJson.url === "string" ? fileJson.url.trim() : "";
+      if (!/^https?:\/\//i.test(resolvedUrl))
+        continue;
+      const ext = fileContainerLabel(row.file);
+      const streamObj = {
+        name: "7Movies Direct - " + q,
+        title: titlePrefix + " - " + q + " " + ext + (row.size ? " (" + row.size + ")" : ""),
+        url: resolvedUrl,
+        quality: q,
+        headers: { "User-Agent": MEDIA_UA },
+        behaviorHints: {
+          notWebReady: true,
+          proxyHeaders: {
+            request: { "User-Agent": MEDIA_UA }
+          }
+        },
+        subtitles: []
+      };
+      if (row.size)
+        streamObj.size = row.size;
+      streams.push(streamObj);
+    }
+    return { streams, uncertain };
+  });
+}
 function getStreams(tmdbId, mediaType, season, episode) {
   return __async(this, null, function* () {
     try {
@@ -379,7 +591,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
       const cleanId = String(tmdbId).trim();
       if (!cleanId)
         return [];
-      const normType = mediaType === "tv" ? "tv" : "movie";
+      const normType = normalizeMediaType(mediaType);
       const s = normType === "tv" ? Math.max(1, parseInt(season, 10) || 1) : null;
       const ep = normType === "tv" ? Math.max(1, parseInt(episode, 10) || 1) : null;
       const cacheKey = normType === "tv" ? `${cleanId}:${s}:${ep}` : cleanId;
@@ -397,16 +609,27 @@ function getStreams(tmdbId, mediaType, season, episode) {
         encCache.set(cleanId, encHash);
       }
       const apiUrl = normType === "tv" ? `${VIDLINK_API}/tv/${encHash}/${s}/${ep}` : `${VIDLINK_API}/movie/${encHash}`;
-      let data;
+      let data = null;
+      let vidlinkMissing = false;
       try {
         data = yield fetchJson(apiUrl, VIDLINK_HEADERS);
       } catch (e) {
-        if (/^HTTP \d+/.test(e.message || ""))
-          streamCache.set(cacheKey, [], EMPTY_TTL_MS);
-        throw e;
+        if (/^HTTP 404\b/.test(e.message || "")) {
+          vidlinkMissing = true;
+        } else {
+          if (/^HTTP \d+/.test(e.message || ""))
+            streamCache.set(cacheKey, [], EMPTY_TTL_MS);
+          throw e;
+        }
       }
-      if (!data || !data.stream) {
-        streamCache.set(cacheKey, [], EMPTY_TTL_MS);
+      if (vidlinkMissing || !data || !data.stream) {
+        const fb = yield fetch7MoviesDownloadsFallback(cleanId, normType, s, ep);
+        if (fb.streams.length) {
+          sortByQuality(fb.streams);
+          streamCache.set(cacheKey, fb.streams, CACHE_TTL_MS);
+          return fb.streams;
+        }
+        streamCache.set(cacheKey, [], fb.uncertain ? UNCERTAIN_EMPTY_TTL_MS : EMPTY_TTL_MS);
         return [];
       }
       const stream = data.stream;
@@ -459,4 +682,4 @@ function getStreams(tmdbId, mediaType, season, episode) {
     }
   });
 }
-module.exports = { getStreams };
+module.exports = { getStreams, selectDownloadRows, fetch7MoviesDownloadsFallback };

@@ -1219,9 +1219,9 @@
             đồng bộ lên TV.</p>
           <ol class="steps">
             <li>
-              <div>Trên điện thoại hoặc máy tính, truy cập <a href="https://nuvioapp.space/account" target="_blank"
-                  rel="noopener"><strong>nuvioapp.space/account</strong></a> → đăng nhập → chọn <strong>Plugins → Add
-                  plugin</strong>.</div>
+              <div>Trên điện thoại hoặc máy tính, truy cập <a href="https://nuvio.tv/account" target="_blank"
+                  rel="noopener"><strong>nuvio.tv/account</strong></a> → đăng nhập → chọn <strong>Plugins → Add
+                  plugin</strong> (dán vào mục <strong>Plugins</strong>, không dán vào Addons).</div>
             </li>
             <li>
               <div>Dán đường dẫn manifest bên dưới rồi bấm Lưu (Save). Mở TV lên kiểm tra: thấy hiện tên các nguồn phát
@@ -1274,8 +1274,7 @@
           </li>
           <li>
             <div><strong>Xem tên miền <span class="mono">.local</span> của máy</strong> — ví dụ <span
-                class="mono">raspberrypi.local</span> hoặc tên máy tính trong mạng LAN. Cách này giúp link không bao giờ
-              bị chết khi modem đổi địa chỉ IP.</div>
+                class="mono">raspberrypi.local</span> hoặc tên máy tính trong mạng LAN. Tên miền <span class="mono">.local</span> chạy ổn định trên Android 12+ (đã kiểm chứng trên Onn 4K Plus / Android 14) và không chết khi đổi IP; với TV Box Android cũ hơn (&lt; 12), hãy gán IP tĩnh trong router.</div>
           </li>
           <li>
             <div><strong>Dán link manifest này vào ứng dụng xem phim</strong>. Tất cả thiết bị trong nhà dùng chung
@@ -1304,15 +1303,13 @@
       <div class="panel rv" id="spanel-vercel" hidden>
         <ol class="steps">
           <li>
-            <div>Kết nối repo vào Vercel — hệ thống sẽ tự nhận diện <span class="mono">server.js</span> để chạy như một
-              server add-on hoàn chỉnh.</div>
+            <div><strong>Chỉ dành cho trang hướng dẫn:</strong> <span class="mono">vercel.json</span> chỉ phục vụ thư mục tĩnh <span class="mono">landing/</span>, <em>không</em> chạy API <span class="mono">/manifest.json</span> hay Stremio add-on.</div>
           </li>
           <li>
-            <div>Ghép tên miền Vercel được cấp với đuôi <span class="mono">/manifest.json</span> rồi thêm vào Nuvio,
-              WuPlay hoặc Stremio.</div>
+            <div>Nếu cần triển khai add-on không máy chủ (serverless), hãy dùng tab <strong>Cloudflare Workers</strong> (<span class="mono">worker.js</span>) ngay bên cạnh.</div>
           </li>
           <li>
-            <div>Mỗi khi repo có bản cập nhật mới, chỉ cần bấm re-deploy trên Vercel để làm mới bộ nguồn.</div>
+            <div>Để dùng đủ cả FlyStream (cần trình duyệt vượt rào), hãy chạy <span class="mono">node server.js</span> trên Raspberry Pi hoặc máy tính tại nhà.</div>
           </li>
         </ol>
       </div>
@@ -1506,7 +1503,7 @@
       <details class="rv">
         <summary>Tôi có phải đăng ký tài khoản hay mua API key không?</summary>
         <p>Hoàn toàn không cần tài khoản hay API key cho các nguồn phim — chỉ cần dán link manifest là dùng được 7Movies
-          và Movy. Riêng với Nuvio, bạn chỉ dùng tài khoản Nuvio cá nhân tại nuvioapp.space để đồng bộ cài đặt lên TV
+          và Movy. Riêng với Nuvio, bạn chỉ dùng tài khoản Nuvio cá nhân tại nuvio.tv để đồng bộ cài đặt lên TV
           cho tiện (hoặc nhập thẳng trên TV cũng được). Chỉ khi dùng thêm FlyStream mới cần bật server phụ trợ.</p>
       </details>
       <details class="rv">
@@ -1524,7 +1521,7 @@
       </details>
       <details class="rv">
         <summary>Tôi có thể xem mã nguồn dự án ở đâu?</summary>
-        <p>Toàn bộ mã nguồn mở theo giấy phép MIT được lưu tại <a
+        <p>Toàn bộ mã nguồn mở theo giấy phép GPL-3.0 được lưu tại <a
             href="https://github.com/phuanh004/direct-streams-providers" target="_blank"
             rel="noopener">github.com/phuanh004/direct-streams-providers</a> — các bộ scraper nằm trong thư mục <span
             class="mono">providers/</span>, mã server nằm ở <span class="mono">server.js</span> / <span
@@ -1535,7 +1532,7 @@
     <footer class="rv">
       <div class="mono" style="font-size:11px;letter-spacing:.1em;opacity:.7">THIẾT LẬP MỘT LẦN —</div>
       <h2>Lên phim tối nay,<br>mượt trên mọi màn hình.</h2>
-      <p style="max-width:560px;opacity:.85">Direct Streams Providers v1.0.14 · Giấy phép MIT · Đã kiểm chứng chạy mượt
+      <p style="max-width:560px;opacity:.85">Direct Streams Providers v1.0.15 · Giấy phép GPL-3.0 · Đã kiểm chứng chạy mượt
         trên onn. 4K Plus / Android TV — giải mã phần cứng Amlogic, không giật đứng hình.</p>
       <p><a href="https://github.com/phuanh004/direct-streams-providers" target="_blank" rel="noopener">Mã nguồn GitHub
           ↗</a> &nbsp;·&nbsp; <a href="#server">Cài đặt server</a> &nbsp;·&nbsp; <a href="#daily">Cách dùng hàng
@@ -1583,7 +1580,7 @@
       // devices
       var devData = {
         tv: { h: 'TV — rạp chiếu phim tại gia', b: '<ol class="steps"><li><div><strong>Mở Nuvio / WuPlay</strong> và chọn phim yêu thích. Các nguồn bạn cài một lần sẽ hiện đầy đủ dưới dạng danh sách chất lượng.</div></li><li><div><strong>Chọn độ phân giải vừa tầm mạng:</strong> ưu tiên Movy 2160p cho TV phòng khách có Wi-Fi mạnh; chọn 7Movies 1080p cho TV stick hoặc khi mạng đông người dùng.</div></li><li><div><strong>Bật phụ đề một lần cho mỗi phim</strong> — các bản phụ đề đã được nhúng sẵn theo luồng (thường có 8–11 ngôn ngữ).</div></li><li><div><strong>Nếu thấy xoay vòng (buffer):</strong> hãy hạ xuống một nấc chất lượng trước khi đổi nguồn — HLS tự điều chỉnh theo mạng, còn MP4 vào phim nhanh nhất.</div></li></ol>' },
-        phone: { h: 'Điện thoại — trung tâm điều khiển từ xa', b: '<ol class="steps"><li><div><strong>Quản lý nguồn cực nhàn:</strong> thêm hoặc gỡ plugin tại <span class="mono">nuvioapp.space/account</span> — thay đổi tự đồng bộ lên TV ngay lập tức, không phải dùng remote gõ từng ký tự.</div></li><li><div><strong>Săn phim trước giờ chiếu:</strong> tranh thủ giờ nghỉ kiểm tra xem phim mới đã có bản đẹp 4K chưa để tối về mở xem luôn.</div></li><li><div><strong>Chỉnh add-on WuPlay cũng ngay trên tay</strong> — chỉ cần quét mã QR trên TV để mở config.wuplay.app và thao tác ngay trên ghế sofa.</div></li></ol>' },
+        phone: { h: 'Điện thoại — trung tâm điều khiển từ xa', b: '<ol class="steps"><li><div><strong>Quản lý nguồn cực nhàn:</strong> thêm hoặc gỡ plugin tại <span class="mono">nuvio.tv/account</span> — thay đổi tự đồng bộ lên TV ngay lập tức, không phải dùng remote gõ từng ký tự.</div></li><li><div><strong>Săn phim trước giờ chiếu:</strong> tranh thủ giờ nghỉ kiểm tra xem phim mới đã có bản đẹp 4K chưa để tối về mở xem luôn.</div></li><li><div><strong>Chỉnh add-on WuPlay cũng ngay trên tay</strong> — chỉ cần quét mã QR trên TV để mở config.wuplay.app và thao tác ngay trên ghế sofa.</div></li></ol>' },
         tablet: { h: 'Máy tính bảng — màn hình phụ cơ động', b: '<ol class="steps"><li><div><strong>Đồng bộ trải nghiệm như TV:</strong> cài Nuvio hoặc Stremio, dán link manifest Cách A là có ngay toàn bộ nguồn phim quen thuộc.</div></li><li><div><strong>Người bạn đồng hành khi đi xa</strong> — Cách A dùng được ở mọi nơi có internet; còn link LAN tại nhà chỉ hoạt động trong mạng Wi-Fi gia đình.</div></li><li><div><strong>Phát trực tiếp không tốn bộ nhớ</strong> — hệ thống stream thẳng từ mạng chứ không tải file về máy, nên chỉ cần đảm bảo kết nối Wi-Fi ổn định.</div></li></ol>' },
         desk: { h: 'Laptop — máy chủ & trạm kỹ thuật', b: '<ol class="steps"><li><div><strong>Dùng làm server phụ trợ tại nhà:</strong> nếu không có Raspberry Pi, bạn chỉ cần mở <span class="mono">npm run serve</span> ở cổng :7070 trên laptop mỗi khi xem nguồn FlyStream / Stremio.</div></li><li><div><strong>Cập nhật định kỳ:</strong> gõ <span class="mono">git pull → npm run build → khởi động lại server</span>. Nên chạy <span class="mono">npm run test:offline</span> kiểm tra trước buổi tối để yên tâm thưởng thức.</div></li><li><div><strong>Xem phim trực tiếp trên máy tính</strong> qua Stremio bằng đường dẫn <span class="mono">stremio://</span> — đầy đủ chất lượng 4K và phụ đề y hệt trên TV.</div></li></ol>' }
       };

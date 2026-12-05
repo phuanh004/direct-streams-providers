@@ -79,17 +79,32 @@ var require_mvm1_byte_codecs = __commonJS({
       const units = new Uint16Array(UTF8_CHUNK + 1);
       let k = 0;
       let i = 0;
-      while (i < bytes.length) {
+      const len = bytes.length;
+      while (i < len) {
         const c = bytes[i++];
         let cp;
         if (c < 128) {
           cp = c;
         } else if (c < 224) {
-          cp = (c & 31) << 6 | bytes[i++] & 63;
+          if (i >= len) {
+            cp = 65533;
+          } else {
+            cp = (c & 31) << 6 | bytes[i++] & 63;
+          }
         } else if (c < 240) {
-          cp = (c & 15) << 12 | (bytes[i++] & 63) << 6 | bytes[i++] & 63;
+          if (i + 1 >= len) {
+            cp = 65533;
+            i = len;
+          } else {
+            cp = (c & 15) << 12 | (bytes[i++] & 63) << 6 | bytes[i++] & 63;
+          }
         } else {
-          cp = (c & 7) << 18 | (bytes[i++] & 63) << 12 | (bytes[i++] & 63) << 6 | bytes[i++] & 63;
+          if (i + 2 >= len) {
+            cp = 65533;
+            i = len;
+          } else {
+            cp = (c & 7) << 18 | (bytes[i++] & 63) << 12 | (bytes[i++] & 63) << 6 | bytes[i++] & 63;
+          }
         }
         if (cp > 65535) {
           cp -= 65536;
@@ -124,12 +139,14 @@ var require_mvm1_byte_codecs = __commonJS({
       }
       return { S, used, acc: mix(2779096485 ^ n) >>> 0 };
     }
-    function keystream(seed, mediaId, len) {
+    function xorKeystreamInPlace(data, seed, mediaId, checkMagic) {
+      const len = data.length;
+      if (checkMagic && len < MAGIC.length)
+        throw new Error("mvm1 magic mismatch");
       const st = initState(seed, mediaId);
       const S = st.S;
       const used = st.used;
       let acc = st.acc;
-      const out = new Uint8Array(len);
       let counter = 0;
       for (let e = 0; e < len; ) {
         const dd = acc % 61;
@@ -144,26 +161,28 @@ var require_mvm1_byte_codecs = __commonJS({
         used[dd] = 1;
         const word = acc >>> 0;
         counter++;
-        out[e++] = 255 & word;
+        data[e++] ^= 255 & word;
         if (e < len)
-          out[e++] = word >>> 8 & 255;
+          data[e++] ^= word >>> 8 & 255;
         if (e < len)
-          out[e++] = word >>> 16 & 255;
+          data[e++] ^= word >>> 16 & 255;
         if (e < len)
-          out[e++] = word >>> 24 & 255;
+          data[e++] ^= word >>> 24 & 255;
+        if (checkMagic && counter === 1) {
+          if (data[0] !== MAGIC[0] || data[1] !== MAGIC[1] || data[2] !== MAGIC[2] || data[3] !== MAGIC[3]) {
+            throw new Error("mvm1 magic mismatch");
+          }
+        }
       }
-      return out;
+      return data;
+    }
+    function keystream(seed, mediaId, len) {
+      const out = new Uint8Array(len);
+      return xorKeystreamInPlace(out, seed, mediaId, false);
     }
     function decryptSources2(payloadText, seed, mediaId) {
-      const cleanText = String(payloadText || "").replace(/^\s*"|"\s*$/g, "").trim();
-      const data = b64decode(cleanText);
-      const ks = keystream(seed, Number(mediaId), data.length);
-      for (let j = 0; j < data.length; j++)
-        data[j] ^= ks[j];
-      for (let j = 0; j < MAGIC.length; j++) {
-        if (data[j] !== MAGIC[j])
-          throw new Error("mvm1 magic mismatch");
-      }
+      const data = b64decode(payloadText);
+      xorKeystreamInPlace(data, seed, Number(mediaId), true);
       return utf8decode(data.subarray(MAGIC.length));
     }
     module2.exports = { b64decode, utf8decode, keystream, decryptSources: decryptSources2 };
@@ -229,16 +248,57 @@ var require_provider_utils = __commonJS({
         }
       );
     }
-    function fetchWithTimeout(url, init, ms, label) {
+    function normalizeMediaType2(mediaType) {
+      const s = String(mediaType || "").trim().toLowerCase();
+      return s === "tv" || s === "series" || s === "show" ? "tv" : "movie";
+    }
+    function safeSleep(ms) {
+      if (typeof setTimeout !== "function" || !(ms > 0))
+        return Promise.resolve();
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    function allSettled2(promises) {
+      if (typeof Promise.allSettled === "function")
+        return Promise.allSettled(promises);
+      return Promise.all(
+        promises.map(
+          (p) => Promise.resolve(p).then(
+            (value) => ({ status: "fulfilled", value }),
+            (reason) => ({ status: "rejected", reason })
+          )
+        )
+      );
+    }
+    function fetchWithTimeout2(url, init, ms, label, externalSignal) {
       if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
         return withTimeout2(fetch(url, init), ms, label);
       }
+      if (externalSignal && externalSignal.aborted) {
+        return Promise.reject(new Error((label || "Fetch") + " aborted"));
+      }
       const controller = new AbortController();
+      let onExternalAbort = null;
+      if (externalSignal && typeof externalSignal.addEventListener === "function") {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      const cleanup = () => {
+        if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+      };
       const opts = Object.assign({}, init || {}, { signal: controller.signal });
-      return withTimeout2(fetch(url, opts), ms, label).catch((err) => {
-        controller.abort();
-        throw err;
-      });
+      return withTimeout2(fetch(url, opts), ms, label).then(
+        (res) => {
+          cleanup();
+          return res;
+        },
+        (err) => {
+          cleanup();
+          controller.abort();
+          throw err;
+        }
+      );
     }
     var TtlCache2 = class {
       constructor(limit, defaultTtlMs) {
@@ -275,7 +335,17 @@ var require_provider_utils = __commonJS({
         return this.map.size;
       }
     };
-    module2.exports = { QUALITY_ORDER, qualityRank, sortByQuality: sortByQuality2, withTimeout: withTimeout2, fetchWithTimeout, TtlCache: TtlCache2 };
+    module2.exports = {
+      QUALITY_ORDER,
+      qualityRank,
+      sortByQuality: sortByQuality2,
+      withTimeout: withTimeout2,
+      fetchWithTimeout: fetchWithTimeout2,
+      TtlCache: TtlCache2,
+      normalizeMediaType: normalizeMediaType2,
+      safeSleep,
+      allSettled: allSettled2
+    };
   }
 });
 
@@ -319,6 +389,7 @@ var BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 var MEDIA_UA = "okhttp/4.12.0";
 var SITE = "https://www.movy.sx";
 var API = "https://api.wecollege.net";
+var TMDB_META_API = "https://db.wecollege.net/3";
 var SUBS_API = "https://subtitles.vidy.st/search";
 var API_HEADERS = {
   "User-Agent": BROWSER_UA,
@@ -355,7 +426,14 @@ var REQUEST_TIMEOUT_MS = 3500;
 var MIN_BATCH_MS = 300;
 var DETAIL_WAIT_MS = 1500;
 var { decryptSources } = require_mvm1_byte_codecs();
-var { sortByQuality, withTimeout, TtlCache } = require_provider_utils();
+var {
+  sortByQuality,
+  withTimeout,
+  fetchWithTimeout,
+  TtlCache,
+  normalizeMediaType,
+  allSettled
+} = require_provider_utils();
 var { parseMasterPlaylist } = require_hls_master_playlist_parser();
 function timeout(promise, ms = 3500) {
   return withTimeout(promise, ms, "Movy timeout");
@@ -372,6 +450,7 @@ function buildQuery(params) {
 }
 var MAX_CACHE_SIZE = 100;
 var seedCache = new TtlCache(MAX_CACHE_SIZE, 3e4);
+var detailCache = new TtlCache(MAX_CACHE_SIZE, 6 * 60 * 60 * 1e3);
 var STREAM_TTL_MS = 10 * 60 * 1e3;
 var EMPTY_TTL_MS = 2 * 60 * 1e3;
 var UNCERTAIN_EMPTY_TTL_MS = 30 * 1e3;
@@ -389,9 +468,11 @@ function getSeed(mediaId, timeoutMs) {
   let pending = seedInflight.get(mediaId);
   if (!pending) {
     pending = (() => __async(this, null, function* () {
-      const res = yield timeout(
-        fetch(API + "/seed?mediaId=" + encodeURIComponent(mediaId), { headers: API_HEADERS }),
-        timeoutMs || REQUEST_TIMEOUT_MS
+      const res = yield fetchWithTimeout(
+        API + "/seed?mediaId=" + encodeURIComponent(mediaId),
+        { headers: API_HEADERS },
+        timeoutMs || REQUEST_TIMEOUT_MS,
+        "Movy seed"
       );
       if (!res.ok)
         throw httpError("seed", res.status);
@@ -408,11 +489,11 @@ function reseed(mediaId, staleSeed, timeoutMs) {
     seedCache.delete(mediaId);
   return getSeed(mediaId, timeoutMs);
 }
-function fetchServerSources(server, params, mediaId, timeoutMs) {
+function fetchServerSources(server, params, mediaId, timeoutMs, signal) {
   return __async(this, null, function* () {
     const attempt = (seed2) => __async(this, null, function* () {
       const url = API + "/" + server + "/sources?" + buildQuery(Object.assign({}, params, { enc: "2", seed: seed2 }));
-      const res = yield timeout(fetch(url, { headers: API_HEADERS }), timeoutMs);
+      const res = yield fetchWithTimeout(url, { headers: API_HEADERS }, timeoutMs, "Movy " + server, signal);
       if (!res.ok)
         throw httpError("sources", res.status);
       return JSON.parse(decryptSources(yield res.text(), seed2, mediaId));
@@ -440,43 +521,87 @@ function siteParams(type, tmdbId, detail, season, episode) {
     imdbId: detail.imdbId
   };
 }
-function fetchDetailParams(tmdbId, mediaType) {
+function fetchDetailParams(tmdbId, mediaType, signal) {
   return __async(this, null, function* () {
+    const cacheKey = mediaType + ":" + tmdbId;
+    const cached = detailCache.get(cacheKey);
+    if (cached)
+      return cached;
     try {
-      const res = yield timeout(
-        fetch(SITE + "/" + mediaType + "/" + tmdbId, {
-          headers: { "User-Agent": BROWSER_UA }
-        }),
-        3e3
+      const metaUrl = TMDB_META_API + "/" + mediaType + "/" + encodeURIComponent(tmdbId) + "?append_to_response=external_ids";
+      const res = yield fetchWithTimeout(
+        metaUrl,
+        { headers: { "User-Agent": BROWSER_UA, Accept: "application/json" } },
+        2e3,
+        "Movy meta",
+        signal
+      );
+      if (res.ok) {
+        const d = yield res.json();
+        if (d && typeof d === "object") {
+          const isTv = mediaType === "tv";
+          const rawTitle = isTv ? d.name || d.original_name : d.title || d.original_title;
+          const dateStr = String((isTv ? d.first_air_date : d.release_date) || "");
+          const yearMatch = /^(\d{4})/.exec(dateStr);
+          const imdb = d.external_ids && d.external_ids.imdb_id || d.imdb_id;
+          const totalSeasons = isTv ? Number.isInteger(d.number_of_seasons) ? d.number_of_seasons : Array.isArray(d.seasons) ? d.seasons.filter((st) => st && st.season_number > 0).length : void 0 : void 0;
+          const out = {
+            title: rawTitle ? encodeURIComponent(String(rawTitle)) : void 0,
+            year: yearMatch ? parseInt(yearMatch[1], 10) : void 0,
+            imdbId: imdb && /^tt\d+$/.test(imdb) ? imdb : void 0,
+            totalSeasons
+          };
+          if (out.title || out.imdbId)
+            detailCache.set(cacheKey, out);
+          return out;
+        }
+      }
+    } catch (_) {
+      if (signal && signal.aborted)
+        return {};
+    }
+    try {
+      const res = yield fetchWithTimeout(
+        SITE + "/" + mediaType + "/" + tmdbId,
+        { headers: { "User-Agent": BROWSER_UA } },
+        2500,
+        "Movy html meta",
+        signal
       );
       if (!res.ok)
         return {};
       const html = yield res.text();
-      const m = html.match(new RegExp("__NEXT_DATA__[^>]*>(.*?)<\\/script>", "s"));
+      const m = html.match(/__NEXT_DATA__[^>]*>([\s\S]*?)<\/script>/);
       if (!m)
         return {};
       const details = JSON.parse(m[1]).props.pageProps.details || {};
-      return {
+      const out = {
         title: details.title ? encodeURIComponent(details.title) : void 0,
         year: details.year,
         imdbId: details.imdbId,
         totalSeasons: Array.isArray(details.seasons) ? details.seasons.length : void 0
       };
+      if (out.title || out.imdbId)
+        detailCache.set(cacheKey, out);
+      return out;
     } catch (e) {
       return {};
     }
   });
 }
-function fetchSubtitles(tmdbId, mediaType, season, episode) {
+function fetchSubtitles(tmdbId, mediaType, season, episode, signal) {
   return __async(this, null, function* () {
     try {
       let url = SUBS_API + "?id=" + encodeURIComponent(tmdbId);
       if (mediaType === "tv") {
         url += "&season=" + (season || 1) + "&episode=" + (episode || 1);
       }
-      const res = yield timeout(
-        fetch(url, { headers: { "User-Agent": BROWSER_UA } }),
-        3e3
+      const res = yield fetchWithTimeout(
+        url,
+        { headers: { "User-Agent": BROWSER_UA } },
+        3e3,
+        "Movy subs",
+        signal
       );
       if (!res.ok)
         return [];
@@ -526,6 +651,7 @@ function serverTitle(server) {
 }
 function walkFallback(servers, ask, o) {
   return new Promise((resolve) => {
+    const hasTimers = typeof setTimeout === "function";
     let next = 0;
     let active = 0;
     let done = false;
@@ -534,8 +660,14 @@ function walkFallback(servers, ask, o) {
       if (done)
         return;
       done = true;
-      if (grace)
+      if (grace && typeof clearTimeout === "function")
         clearTimeout(grace);
+      if (o.onFinish) {
+        try {
+          o.onFinish();
+        } catch (_) {
+        }
+      }
       resolve();
     };
     const stopLaunching = () => o.hasStreams() || o.state.rateLimited;
@@ -554,14 +686,21 @@ function walkFallback(servers, ask, o) {
               return;
             const had = o.hasStreams();
             o.collect(data, srv);
-            if (!had && o.hasStreams())
-              grace = setTimeout(finish, FOUND_GRACE_MS);
+            if (!had && o.hasStreams()) {
+              if (hasTimers)
+                grace = setTimeout(finish, FOUND_GRACE_MS);
+              else
+                finish();
+            }
           },
           (err) => {
             if (!done)
               o.noteFailure(err);
           }
-        ).then(() => {
+        ).catch((err) => {
+          if (!done)
+            o.noteFailure(err);
+        }).then(() => {
           active--;
           if (done)
             return;
@@ -579,10 +718,10 @@ function walkFallback(servers, ask, o) {
     launch();
   });
 }
-function labelAutoRow(row, timeoutMs) {
+function labelAutoRow(row, timeoutMs, signal) {
   return __async(this, null, function* () {
     try {
-      const res = yield timeout(fetch(row.url, { headers: STREAM_HEADERS }), timeoutMs);
+      const res = yield fetchWithTimeout(row.url, { headers: STREAM_HEADERS }, timeoutMs, "Movy master", signal);
       if (!res.ok)
         return;
       const variants = parseMasterPlaylist(yield res.text(), row.url).filter((v) => v.height);
@@ -603,6 +742,18 @@ function labelAutoRow(row, timeoutMs) {
 }
 function getStreams(tmdbId, mediaType, season, episode, opts) {
   return __async(this, null, function* () {
+    const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
+    const lookupController = hasAbort ? new AbortController() : null;
+    const subsController = hasAbort ? new AbortController() : null;
+    let fallbackController = null;
+    const abortLookup = () => {
+      if (lookupController && !lookupController.signal.aborted)
+        lookupController.abort();
+      if (subsController && !subsController.signal.aborted)
+        subsController.abort();
+      if (fallbackController && !fallbackController.signal.aborted)
+        fallbackController.abort();
+    };
     try {
       let collectSources2 = function(data, server) {
         if (!data)
@@ -668,22 +819,37 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
       const requestTimeoutMs = opts && opts.requestTimeoutMs || REQUEST_TIMEOUT_MS;
       const startedAt = Date.now();
       const left = () => budgetMs - (Date.now() - startedAt);
-      const type = mediaType === "tv" ? "tv" : "movie";
+      const type = normalizeMediaType(mediaType);
       const s = type === "tv" ? Math.max(1, parseInt(season, 10) || 1) : null;
       const ep = type === "tv" ? Math.max(1, parseInt(episode, 10) || 1) : null;
       const cacheKey = type + ":" + cleanId + ":" + s + ":" + ep;
       const cached = streamCache.get(cacheKey);
       if (cached)
         return cached;
-      const detailPromise = fetchDetailParams(cleanId, type);
-      const subsPromise = fetchSubtitles(cleanId, type, s, ep).catch(() => []);
-      try {
-        yield getSeed(cleanId, Math.min(requestTimeoutMs, left()));
-      } catch (e) {
-        streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
-        return [];
+      const lookupSignal = lookupController ? lookupController.signal : void 0;
+      const subsSignal = subsController ? subsController.signal : void 0;
+      const isSyncRuntime = typeof setTimeout !== "function";
+      let detail = {};
+      let subsPromise = null;
+      if (isSyncRuntime) {
+        try {
+          yield getSeed(cleanId, Math.min(requestTimeoutMs, left()));
+        } catch (e) {
+          streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
+          return [];
+        }
+        detail = (yield fetchDetailParams(cleanId, type).catch(() => ({}))) || {};
+      } else {
+        const detailPromise = fetchDetailParams(cleanId, type, lookupSignal);
+        subsPromise = fetchSubtitles(cleanId, type, s, ep, subsSignal).catch(() => []);
+        try {
+          yield getSeed(cleanId, Math.min(requestTimeoutMs, left()));
+        } catch (e) {
+          streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
+          return [];
+        }
+        detail = (yield timeout(detailPromise, Math.max(1, Math.min(DETAIL_WAIT_MS, left()))).catch(() => ({}))) || {};
       }
-      const detail = (yield timeout(detailPromise, Math.max(1, Math.min(DETAIL_WAIT_MS, left()))).catch(() => ({}))) || {};
       const params = siteParams(type, cleanId, detail, s, ep);
       const streams = [];
       const seenUrls = /* @__PURE__ */ new Set();
@@ -696,8 +862,10 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
         if (/timeout/i.test(String(err && err.message || "")))
           state.sawTimeout = true;
       };
-      const primaryResults = yield Promise.allSettled(
-        PRIMARY_SERVERS.map((srv) => fetchServerSources(srv, params, cleanId, Math.min(requestTimeoutMs, left())))
+      const primaryResults = yield allSettled(
+        PRIMARY_SERVERS.map(
+          (srv) => fetchServerSources(srv, params, cleanId, Math.min(requestTimeoutMs, left()), lookupSignal)
+        )
       );
       primaryResults.forEach((res, i) => {
         if (res.status === "fulfilled" && res.value)
@@ -706,26 +874,43 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
           noteFailure(res.reason);
       });
       if (!streams.length && !state.rateLimited) {
-        yield walkFallback(FALLBACK_SERVERS, (srv, ms) => fetchServerSources(srv, params, cleanId, ms), {
-          left,
-          requestTimeoutMs,
-          collect: collectSources2,
-          hasStreams: () => streams.length > 0,
-          noteFailure,
-          state
-        });
+        fallbackController = hasAbort ? new AbortController() : null;
+        const fbSignal = fallbackController ? fallbackController.signal : void 0;
+        yield walkFallback(
+          FALLBACK_SERVERS,
+          (srv, ms) => fetchServerSources(srv, params, cleanId, ms, fbSignal),
+          {
+            left,
+            requestTimeoutMs,
+            collect: collectSources2,
+            hasStreams: () => streams.length > 0,
+            noteFailure,
+            state,
+            onFinish: () => {
+              if (fallbackController && !fallbackController.signal.aborted)
+                fallbackController.abort();
+            }
+          }
+        );
       }
       const sawTimeout = state.sawTimeout;
       const rateLimited = state.rateLimited;
       if (autoRows.length && left() > 200) {
-        yield Promise.all(autoRows.map((row) => labelAutoRow(row, Math.min(MASTER_PEEK_MS, left()))));
+        yield Promise.all(
+          autoRows.map((row) => labelAutoRow(row, Math.min(MASTER_PEEK_MS, left()), lookupSignal))
+        );
       }
       if (!streams.length) {
         streamCache.set(cacheKey, [], sawTimeout || rateLimited ? UNCERTAIN_EMPTY_TTL_MS : EMPTY_TTL_MS);
         return [];
       }
       let subs = payloadSubs;
-      if (!subs.length) {
+      if (subs.length) {
+        if (subsController && !subsController.signal.aborted)
+          subsController.abort();
+      } else if (isSyncRuntime) {
+        subs = yield fetchSubtitles(cleanId, type, s, ep).catch(() => []);
+      } else {
         subs = yield timeout(subsPromise, Math.max(1, Math.min(2500, left()))).catch(() => []);
       }
       for (const st of streams)
@@ -736,6 +921,8 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
     } catch (e) {
       console.error("[Movy] " + (e && e.message ? e.message : e));
       return [];
+    } finally {
+      abortLookup();
     }
   });
 }

@@ -114,6 +114,22 @@ async function run() {
   assert.strictEqual(body.streams.length, 3, "Movy, 7Movies and FlyStream rows all returned");
   console.log("✓ router: /stream/movie/tt5109280.json -> 527774 for Movy, 7Movies and FlyStream");
 
+  // 8. Concurrent identical IMDb lookups share one TMDB /find call (in-flight dedup)
+  resolve = freshResolver();
+  let slowCalls = 0;
+  handlers = {
+    find: async () => {
+      slowCalls++;
+      await new Promise((r) => setTimeout(r, 30));
+      return json(200, { movie_results: [{ id: Number(RAYA_TMDB) }], tv_results: [] });
+    },
+    cinemeta: cinemetaSays(RAYA_CINEMETA_STALE),
+  };
+  const deduped = await Promise.all([1, 2, 3, 4].map(() => resolve(RAYA_IMDB, "movie")));
+  assert.deepStrictEqual(deduped, [RAYA_TMDB, RAYA_TMDB, RAYA_TMDB, RAYA_TMDB]);
+  assert.strictEqual(slowCalls, 1, "4 concurrent lookups must trigger 1 TMDB /find request");
+  console.log("✓ 4 concurrent IMDb lookups share 1 in-flight TMDB /find request");
+
   console.log("\n✅ id resolver offline tests passed\n");
 }
 

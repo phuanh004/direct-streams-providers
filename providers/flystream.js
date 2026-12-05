@@ -85,16 +85,57 @@ var require_provider_utils = __commonJS({
         }
       );
     }
-    function fetchWithTimeout(url, init, ms, label) {
+    function normalizeMediaType(mediaType) {
+      const s = String(mediaType || "").trim().toLowerCase();
+      return s === "tv" || s === "series" || s === "show" ? "tv" : "movie";
+    }
+    function safeSleep(ms) {
+      if (typeof setTimeout !== "function" || !(ms > 0))
+        return Promise.resolve();
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    function allSettled(promises) {
+      if (typeof Promise.allSettled === "function")
+        return Promise.allSettled(promises);
+      return Promise.all(
+        promises.map(
+          (p) => Promise.resolve(p).then(
+            (value) => ({ status: "fulfilled", value }),
+            (reason) => ({ status: "rejected", reason })
+          )
+        )
+      );
+    }
+    function fetchWithTimeout(url, init, ms, label, externalSignal) {
       if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
         return withTimeout2(fetch(url, init), ms, label);
       }
+      if (externalSignal && externalSignal.aborted) {
+        return Promise.reject(new Error((label || "Fetch") + " aborted"));
+      }
       const controller = new AbortController();
+      let onExternalAbort = null;
+      if (externalSignal && typeof externalSignal.addEventListener === "function") {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      const cleanup = () => {
+        if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+      };
       const opts = Object.assign({}, init || {}, { signal: controller.signal });
-      return withTimeout2(fetch(url, opts), ms, label).catch((err) => {
-        controller.abort();
-        throw err;
-      });
+      return withTimeout2(fetch(url, opts), ms, label).then(
+        (res) => {
+          cleanup();
+          return res;
+        },
+        (err) => {
+          cleanup();
+          controller.abort();
+          throw err;
+        }
+      );
     }
     var TtlCache2 = class {
       constructor(limit, defaultTtlMs) {
@@ -131,7 +172,17 @@ var require_provider_utils = __commonJS({
         return this.map.size;
       }
     };
-    module2.exports = { QUALITY_ORDER, qualityRank, sortByQuality: sortByQuality2, withTimeout: withTimeout2, fetchWithTimeout, TtlCache: TtlCache2 };
+    module2.exports = {
+      QUALITY_ORDER,
+      qualityRank,
+      sortByQuality: sortByQuality2,
+      withTimeout: withTimeout2,
+      fetchWithTimeout,
+      TtlCache: TtlCache2,
+      normalizeMediaType,
+      safeSleep,
+      allSettled
+    };
   }
 });
 
@@ -247,12 +298,14 @@ ${details || "Direct HLS Stream"}`,
       return streams;
     }
     var BROWSER_API_TIMEOUT_MS = 6500;
+    var BROWSER_HARD_TIMEOUT_MS = 25e3;
     function hostChallengeBrowser() {
       return typeof challengeBrowser !== "undefined" && challengeBrowser && typeof challengeBrowser.execute === "function" ? challengeBrowser : null;
     }
     var BROWSER_ORIGIN_PAGE = API_BASE + "/robots.txt";
-    function inPageFetchJs(path) {
-      return "(async () => { const r = await fetch(" + JSON.stringify(path) + ", { headers: { Accept: 'application/json' }, credentials: 'same-origin' }); return JSON.stringify({ status: r.status, body: await r.text() }); })()";
+    function inPageFetchJs(path, hardTimeoutMs) {
+      const cap = Number(hardTimeoutMs) || BROWSER_HARD_TIMEOUT_MS;
+      return "(async () => { const ac = typeof AbortController === 'function' ? new AbortController() : null; const t = ac ? setTimeout(() => ac.abort(), " + cap + ") : null; try { const r = await fetch(" + JSON.stringify(path) + ", { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal: ac ? ac.signal : undefined }); return JSON.stringify({ status: r.status, body: await r.text() }); } finally { if (t) clearTimeout(t); } })()";
     }
     function parseBrowserResult(cb, r, title) {
       return __async(this, null, function* () {
@@ -267,8 +320,14 @@ ${details || "Direct HLS Stream"}`,
     function fetchViaHostBrowser(cb, url, title, timeoutMs) {
       return __async(this, null, function* () {
         const budget = timeoutMs || BROWSER_API_TIMEOUT_MS;
+        const hardCap = Math.max(budget * 3, BROWSER_HARD_TIMEOUT_MS);
         const work = Promise.resolve().then(
-          () => cb.execute(BROWSER_ORIGIN_PAGE, { reuse: true, evaluateJs: inPageFetchJs(url.slice(API_BASE.length)), timeoutMs: budget })
+          () => cb.execute(BROWSER_ORIGIN_PAGE, {
+            reuse: true,
+            evaluateJs: inPageFetchJs(url.slice(API_BASE.length), hardCap),
+            timeoutMs: budget,
+            evaluateCapMs: hardCap
+          })
         ).then((r) => parseBrowserResult(cb, r, title));
         try {
           return yield withTimeout2(work, budget + 500, "FlyStream API (browser)");
