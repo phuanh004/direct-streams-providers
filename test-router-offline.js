@@ -39,7 +39,11 @@ function stub(rel, exportsObj) {
 }
 stub("src/movy/index.js", { getStreams: fast("movy", 3), fetchSubtitles: async () => subs });
 stub("src/7movies/index.js", { getStreams: fast("seven", 2) });
-stub("src/flystream/index.js", { getStreams: fly });
+stub("src/flystream/index.js", { getStreamResult: async (...args) => {
+  if (flyMode === "denied") return { error: "upstream_forbidden", streams: [] };
+  if (flyMode === "empty") return { streams: [] };
+  return { streams: await fly(...args) };
+} });
 
 const { route, handleStreams } = require("./src/stremio/router");
 
@@ -102,6 +106,21 @@ async function run() {
   const compData = JSON.parse(compRes.body);
   assert.strictEqual(compData.ok, true);
   assert(compData.streams.length > 0);
+
+  const lan = { clientAddress: "192.168.1.20" };
+  flyMode = "denied";
+  const denied = await route("/companion/flystream", { tmdbId: "823464" }, "http://h", lan);
+  assert.strictEqual(denied.status, 502);
+  assert.strictEqual(JSON.parse(denied.body).error, "upstream_forbidden");
+  const movie = await handleStreams("movie", "tmdb:823464", "http://h");
+  assert.deepStrictEqual(movie.streams.find(s => s.externalUrl), {
+    name: "FlyStream · Open website", externalUrl: "https://flystream.net/movie/823464",
+  });
+  flyMode = "empty";
+  const empty = await route("/companion/flystream", { tmdbId: "823464" }, "http://h", lan);
+  assert.strictEqual(empty.status, 200);
+  assert(!(await handleStreams("movie", "tmdb:823464", "http://h")).streams.some(s => s.externalUrl));
+  flyMode = "ok";
 
   const cookieRes = await route("/companion/flystream/cookies", {}, "http://h", { clientAddress: "192.168.1.20" });
   assert.strictEqual(cookieRes.status, 200);

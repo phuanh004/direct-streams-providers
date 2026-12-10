@@ -174,7 +174,7 @@ function inPageFetchJs(path, hardTimeoutMs) {
 // Turns a host execute() result into the { ok, streams | reason } contract.
 async function parseBrowserResult(cb, r, title) {
   const res = JSON.parse(String((r && r.result) || ""));
-  if (res.status !== 200) return { ok: false, reason: `browser HTTP ${res.status}` };
+  if (res.status !== 200) return { ok: false, status: res.status, reason: `browser HTTP ${res.status}` };
   const cookie = (r && r.cookies) || (typeof cb.getCookies === "function" ? await cb.getCookies() : "");
   const userAgent = (r && r.userAgent) || (typeof cb.getUserAgent === "function" ? await cb.getUserAgent() : BROWSER_UA);
   return { ok: true, streams: mapApiStreams(JSON.parse(res.body), title, { cookie, userAgent }), via: "browser" };
@@ -233,6 +233,12 @@ async function queryCompanion(host, qs) {
   const endpoint = `${host}/companion/flystream?${qs}`;
   console.log(`[FlyStream] Querying companion: ${endpoint}`);
   const res = await fetchWithTimeout(endpoint, undefined, COMPANION_TIMEOUT_MS, "FlyStream Companion");
+  if (res && res.status === 502) {
+    const data = await res.json();
+    if (data && data.error === "upstream_forbidden") {
+      return { ok: false, reason: "companion reported upstream HTTP 403", status: 403 };
+    }
+  }
   if (!res || !res.ok) throw new Error(`HTTP ${res && res.status}`);
   const data = await res.json();
   if (!data || !data.ok || !Array.isArray(data.streams) || data.streams.length === 0) {
@@ -249,10 +255,18 @@ function firstSuccess(promises) {
   return new Promise((resolve) => {
     let pending = promises.length;
     if (!pending) return resolve(null);
+    let denial = null;
+    function finished() {
+      if (--pending === 0) resolve(denial);
+    }
     promises.forEach((p) =>
-      p.then(resolve, (err) => {
+      p.then((result) => {
+        if (result.ok) return resolve(result);
+        denial = result;
+        finished();
+      }, (err) => {
         console.warn(`[FlyStream] Companion failed: ${(err && err.message) || err}`);
-        if (--pending === 0) resolve(null);
+        finished();
       })
     );
   });
@@ -270,7 +284,7 @@ async function fetchViaCompanion(query) {
     .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v))
     .join("&");
   const result = await firstSuccess(candidates.map((host) => queryCompanion(host, qs)));
-  if (result) console.log(`[FlyStream] Companion returned ${result.streams.length} stream(s)`);
+  if (result && result.ok) console.log(`[FlyStream] Companion returned ${result.streams.length} stream(s)`);
   return result;
 }
 
@@ -291,14 +305,14 @@ async function fetchApiStreams(query, opts) {
   // Not in host browser context (e.g. Nuvio on Android TV): check LAN companion.
   // The server's own /companion route passes skipCompanion so it can never call itself.
   const companionResult = opts && opts.skipCompanion ? null : await fetchViaCompanion(query);
-  if (companionResult && companionResult.ok) {
+  if (companionResult) {
     return companionResult;
   }
 
   const url = buildApiUrl(buildApiParams(query));
   try {
     const res = await fetchWithTimeout(url, { headers: API_HEADERS }, API_TIMEOUT_MS, "FlyStream API");
-    if (res.status !== 200) return { ok: false, reason: `HTTP ${res.status}` };
+    if (res.status !== 200) return { ok: false, status: res.status, reason: `HTTP ${res.status}` };
     const data = JSON.parse(await res.text());
     return { ok: true, streams: mapApiStreams(data, query.title) };
   } catch (err) {

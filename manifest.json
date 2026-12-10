@@ -47,7 +47,7 @@
       "id": "flystream",
       "name": "FlyStream",
       "description": "flystream.net sources (JSON /api/streams) - direct HLS up to 4K HEVC",
-      "version": "1.0.8",
+      "version": "1.0.9",
       "author": "Anh Pham",
       "supportedTypes": [
         "movie",

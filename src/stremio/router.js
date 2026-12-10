@@ -16,7 +16,7 @@ const { resolveTmdbId } = require("./id-resolver");
 const { toIso6392 } = require("./languages");
 const { getStreams: get7MoviesStreams } = require("../7movies/index");
 const { getStreams: getMovyStreams, fetchSubtitles: fetchMovySubtitles } = require("../movy/index");
-const { getStreams: getFlyStreamStreams } = require("../flystream/index");
+const { getStreamResult: getFlyStreamResult } = require("../flystream/index");
 const { CORS_HEADERS } = require("./http-constants");
 const { handleSubtitleProxy } = require("./subtitle-proxy");
 const { companionAllowed } = require("./client-address-private-network-check");
@@ -98,7 +98,13 @@ const PROVIDERS = [
   { tag: "Movy", getStreams: getMovyStreams },
   { tag: "7Movies", getStreams: get7MoviesStreams },
   // splitVariants: one row per HLS quality + Auto (variant URLs resolved against baseUrl below)
-  { tag: "FlyStream", getStreams: (id, type, s, e) => getFlyStreamStreams(id, type, s, e, { splitVariants: true }) },
+  { tag: "FlyStream", getStreams: async (id, type, season, episode) => {
+    const result = await getFlyStreamResult(id, type, season, episode, { splitVariants: true });
+    if (result.error === "upstream_forbidden" && type === "movie" && /^\d+$/.test(id)) {
+      return [{ name: "FlyStream · Open website", externalUrl: `https://flystream.net/movie/${id}` }];
+    }
+    return result.streams;
+  } },
 ];
 
 // Each provider gets this long; a late provider is dropped from the response instead of
@@ -178,6 +184,7 @@ function mapSubtitles(rawSubs, baseUrl) {
  * instead of O(S x T) mapping work and allocations.
  */
 function toStremioStream(s, providerTag, baseUrl, subMemo) {
+  if (s.externalUrl) return { name: s.name, externalUrl: s.externalUrl };
   let subtitles = [];
   if (Array.isArray(s.subtitles)) {
     subtitles = subMemo ? subMemo.get(s.subtitles) : undefined;
@@ -342,15 +349,22 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
     const mediaType = query.type || query.mediaType || "movie";
     const season = query.season ? parseInt(query.season, 10) : 1;
     const episode = query.episode ? parseInt(query.episode, 10) : 1;
-    const streams = tmdbId
-      ? await getFlyStreamStreams(tmdbId, mediaType, season, episode, {
+    const result = tmdbId
+      ? await getFlyStreamResult(tmdbId, mediaType, season, episode, {
           skipCompanion: true,
           splitVariants: true,
           meta: companionMeta(query),
         })
-      : [];
+      : { streams: [], error: "missing_id" };
+    if (result.error) {
+      return {
+        status: result.error === "missing_id" ? 400 : 502,
+        headers: COMPANION_HEADERS,
+        body: JSON.stringify({ ok: false, streams: [], error: result.error }),
+      };
+    }
     // Fresh objects with resolved variant URLs; the cached originals keep the placeholder.
-    const out = streams.map((s) => {
+    const out = result.streams.map((s) => {
       const url = resolveVariantUrl(s.url, baseUrl);
       return url === s.url ? s : Object.assign({}, s, { url });
     });
