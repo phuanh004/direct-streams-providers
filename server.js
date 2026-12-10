@@ -9,11 +9,17 @@
  * Usage:
  *   node server.js
  *   PORT=7000 node server.js
+ *
+ * Optional HTTPS listener for Stremio's HLS proxy (it only fetches https:// and accepts
+ * self-signed certificates; see src/shared/hls-stremio-proxy-safe-playlist.js):
+ *   STREMIO_HLS_HTTPS_PORT=7443 HTTPS_CERT=/path/cert.pem HTTPS_KEY=/path/key.pem node server.js
+ * Stremio then installs http://<host>:<PORT>/stremio/manifest.json.
  */
 
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const https = require("https");
 
 // Load .env file if present (zero external dependencies)
 function loadEnv() {
@@ -89,7 +95,7 @@ if (enableBrowser) {
 const PORT = parseInt(process.env.PORT || "7070", 10);
 const HOST = process.env.HOST || "0.0.0.0";
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res, scheme) {
   // Handle CORS preflight
   if (req.method === "OPTIONS") {
     res.writeHead(204, CORS_HEADERS);
@@ -109,14 +115,14 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, "http://127.0.0.1");
   const pathname = parsedUrl.pathname || "/";
   const query = Object.fromEntries(parsedUrl.searchParams.entries());
-  const proto = req.headers["x-forwarded-proto"] || "http";
+  const proto = req.headers["x-forwarded-proto"] || scheme;
   const baseUrl = `${proto}://${host}`;
 
   console.log(`[HTTP] ${req.method} ${pathname}`);
 
   try {
     const clientAddress = effectiveClientAddress(req.socket.remoteAddress, req.headers["x-forwarded-for"]);
-    const response = await route(pathname, query, baseUrl, { clientAddress });
+    const response = await route(pathname, query, baseUrl, { clientAddress, headers: req.headers });
     res.writeHead(response.status, response.headers);
     if (req.method === "HEAD") {
       res.end();
@@ -128,7 +134,24 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(500, CORS_HEADERS);
     res.end(JSON.stringify({ error: "Internal server error" }));
   }
-});
+}
+
+const server = http.createServer((req, res) => handleRequest(req, res, "http"));
+
+// HTTPS listener for Stremio's HLS proxy. Off unless all three settings are present; a missing
+// or unreadable certificate is logged and the HTTP add-on keeps running.
+const HTTPS_PORT = parseInt(process.env.STREMIO_HLS_HTTPS_PORT || "", 10);
+if (HTTPS_PORT > 0) {
+  try {
+    const tls = { cert: fs.readFileSync(process.env.HTTPS_CERT || ""), key: fs.readFileSync(process.env.HTTPS_KEY || "") };
+    https
+      .createServer(tls, (req, res) => handleRequest(req, res, "https"))
+      .on("error", (err) => console.warn("[HTTPS] listener error:", err.message || err))
+      .listen(HTTPS_PORT, HOST, () => console.log(`[HTTPS] Stremio HLS route on ${HOST}:${HTTPS_PORT}`));
+  } catch (err) {
+    console.warn("[HTTPS] not started (STREMIO_HLS_HTTPS_PORT set, HTTPS_CERT/HTTPS_KEY unreadable):", err.message || err);
+  }
+}
 
 server.listen(PORT, HOST, () => {
   const localUrl = `http://127.0.0.1:${PORT}/manifest.json`;

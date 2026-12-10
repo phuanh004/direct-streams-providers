@@ -115,6 +115,19 @@ HOST=0.0.0.0
 CHALLENGE_BROWSER=patchright
 CHALLENGE_BROWSER_PROFILE=/home/<user>/.config/dsp-challenge-browser
 DISPLAY=:0
+# Stremio only (see §6): HTTPS listener for the FlyStream playlist route
+STREMIO_HLS_HTTPS_PORT=7443
+HTTPS_CERT=/home/<user>/.config/dsp/cert.pem
+HTTPS_KEY=/home/<user>/.config/dsp/key.pem
+```
+
+Self-signed certificate for that listener (Stremio's proxy accepts it; nothing else talks to it):
+
+```bash
+mkdir -p ~/.config/dsp && chmod 700 ~/.config/dsp
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=dsp-companion" \
+  -keyout ~/.config/dsp/key.pem -out ~/.config/dsp/cert.pem
+chmod 600 ~/.config/dsp/key.pem
 ```
 
 > 🔒 **Security Notice**: Never commit `.env` containing local network IP addresses or private paths to GitHub. `.env` is ignored in `.gitignore`.
@@ -186,13 +199,33 @@ sudo systemctl status direct-streams-providers
 
 ## 6. Client Configuration
 
-### Stremio & WuPlay
-In Stremio or WuPlay, navigate to **Add-ons** → **Community Add-ons** and install by URL:
+### WuPlay
+Add the root manifest (WuPlay keeps add-ons in its cloud profile at config.wuplay.app):
 ```text
-http://<YOUR_LAN_IP>:7070/manifest.json
+http://<companion-host>.local:7070/manifest.json
 ```
+FlyStream rows point straight at flystream.net, or at the single-variant master on `:7070` (§8); WuPlay's ExoPlayer sends the `proxyHeaders` itself.
 
-### Nuvio TV (Android TV)
+### Stremio (Android TV 1.10.4 verified)
+Install the **Stremio build** of the manifest under **Addons → Add addon**:
+```text
+http://<YOUR_LAN_IP>:7070/stremio/manifest.json
+```
+Why a separate path: Stremio does not hand `proxyHeaders` streams to ExoPlayer directly. Its bundled streaming server (`assets/server.js`) proxies them, and that proxy has two limits FlyStream hits:
+
+1. **`.tsnull`**: it rewrites every absolute playlist URI as `pathname + url.parse(line).search`. Legacy `url.parse` gives `search: null` when there is no query, so `.../asset/<token>.ts` becomes `.../asset/<token>.tsnull` and 404s. Every FlyStream URI (init map, segments, variant playlists) is absolute and query-less.
+2. **https only**: it fetches with an `https.Agent`, so an `http://` origin fails with `ERR_INVALID_PROTOCOL`. It does not verify certificates (`rejectUnauthorized: false`).
+
+Under `/stremio/`, FlyStream rows point at `https://<host>:STREMIO_HLS_HTTPS_PORT/hls/flystream/media.m3u8?u=<FlyStream playlist>`. That route:
+- fetches the playlist with the Cookie / Referer / User-Agent the Stremio proxy forwards from the row's `proxyHeaders`;
+- appends `?` to every query-less absolute URI (FlyStream and its CDN ignore an empty query; the `null` suffix 404s);
+- points master entries back through itself.
+
+It accepts FlyStream playlist URL shapes only and is LAN-only. The other providers' rows and every row under the root manifest are unchanged. Use the IP or a name the TV's Stremio server can resolve, because the HTTPS URL reuses the host the add-on was installed with.
+
+Code: `src/shared/hls-stremio-proxy-safe-playlist.js`; test: `test-stremio-hls-offline.js`.
+
+### Nuvio TV (Android TV, plugin; 1.2.0-beta.6 verified 2026-12-10 with S1 4K)
 When running the `flystream` scraper in Nuvio TV:
 - If running on the same local network as your companion server, configure `FLYSTREAM_COMPANION_URL`:
   ```ini

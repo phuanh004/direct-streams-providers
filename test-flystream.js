@@ -61,7 +61,7 @@ global.fetch = async (url, opts) => {
 
 const api = require("./src/flystream/flystream-api-streams.js");
 const meta = require("./src/flystream/tmdb-title-metadata.js");
-const { getStreams, search, fetchPageDOM } = require("./providers/flystream.js");
+const { getStreams, getStreamResult, search, fetchPageDOM } = require("./providers/flystream.js");
 
 function query(url) {
   const out = {};
@@ -201,6 +201,7 @@ async function runTests() {
   );
   assert.strictEqual(viaBrowser[0].headers["User-Agent"], "CustomUA/1.0", "matching browser UA forwarded");
   global.challengeBrowser.execute = async () => ({ status: 200, result: JSON.stringify({ status: 403, body: "<html>403</html>" }) });
+  assert.deepStrictEqual(await getStreamResult("21", "movie"), { streams: [], error: "upstream_forbidden" });
   assert.deepStrictEqual(await getStreams("21", "movie"), [], "browser 403 -> []");
   global.challengeBrowser.execute = async () => {
     throw new Error("interstitial did not clear");
@@ -259,6 +260,11 @@ async function runTests() {
   const fellBack = await api.fetchApiStreams({ mediaType: "movie", title: "T", tmdbId: 4 });
   assert.strictEqual(fellBack.ok, true);
   assert.notStrictEqual(fellBack.via, "companion");
+  global.__companion = async () => json({ ok: false, error: "upstream_forbidden", streams: [] }, 502);
+  const beforeDenial = apiCalls().length;
+  const denied = await api.fetchApiStreams({ mediaType: "movie", title: "T", tmdbId: 4 });
+  assert.strictEqual(denied.status, 403);
+  assert.strictEqual(apiCalls().length, beforeDenial, "explicit denial must not trigger a direct fallback");
   delete process.env.FLYSTREAM_COMPANION_URL;
   delete global.__companion;
   console.log("✓ all companions down -> direct API fallback");

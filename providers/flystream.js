@@ -311,7 +311,7 @@ ${details || "Direct HLS Stream"}`,
       return __async(this, null, function* () {
         const res = JSON.parse(String(r && r.result || ""));
         if (res.status !== 200)
-          return { ok: false, reason: `browser HTTP ${res.status}` };
+          return { ok: false, status: res.status, reason: `browser HTTP ${res.status}` };
         const cookie = r && r.cookies || (typeof cb.getCookies === "function" ? yield cb.getCookies() : "");
         const userAgent = r && r.userAgent || (typeof cb.getUserAgent === "function" ? yield cb.getUserAgent() : BROWSER_UA2);
         return { ok: true, streams: mapApiStreams(JSON.parse(res.body), title, { cookie, userAgent }), via: "browser" };
@@ -352,6 +352,12 @@ ${details || "Direct HLS Stream"}`,
         const endpoint = `${host}/companion/flystream?${qs}`;
         console.log(`[FlyStream] Querying companion: ${endpoint}`);
         const res = yield fetchWithTimeout(endpoint, void 0, COMPANION_TIMEOUT_MS, "FlyStream Companion");
+        if (res && res.status === 502) {
+          const data2 = yield res.json();
+          if (data2 && data2.error === "upstream_forbidden") {
+            return { ok: false, reason: "companion reported upstream HTTP 403", status: 403 };
+          }
+        }
         if (!res || !res.ok)
           throw new Error(`HTTP ${res && res.status}`);
         const data = yield res.json();
@@ -366,11 +372,20 @@ ${details || "Direct HLS Stream"}`,
         let pending = promises.length;
         if (!pending)
           return resolve(null);
+        let denial = null;
+        function finished() {
+          if (--pending === 0)
+            resolve(denial);
+        }
         promises.forEach(
-          (p) => p.then(resolve, (err) => {
+          (p) => p.then((result) => {
+            if (result.ok)
+              return resolve(result);
+            denial = result;
+            finished();
+          }, (err) => {
             console.warn(`[FlyStream] Companion failed: ${err && err.message || err}`);
-            if (--pending === 0)
-              resolve(null);
+            finished();
           })
         );
       });
@@ -382,7 +397,7 @@ ${details || "Direct HLS Stream"}`,
           return null;
         const qs = buildApiParams(query).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
         const result = yield firstSuccess(candidates.map((host) => queryCompanion(host, qs)));
-        if (result)
+        if (result && result.ok)
           console.log(`[FlyStream] Companion returned ${result.streams.length} stream(s)`);
         return result;
       });
@@ -395,14 +410,14 @@ ${details || "Direct HLS Stream"}`,
           return fetchViaHostBrowser(cb, url2, query.title, opts && opts.browserTimeoutMs);
         }
         const companionResult = opts && opts.skipCompanion ? null : yield fetchViaCompanion(query);
-        if (companionResult && companionResult.ok) {
+        if (companionResult) {
           return companionResult;
         }
         const url = buildApiUrl(buildApiParams(query));
         try {
           const res = yield fetchWithTimeout(url, { headers: API_HEADERS }, API_TIMEOUT_MS, "FlyStream API");
           if (res.status !== 200)
-            return { ok: false, reason: `HTTP ${res.status}` };
+            return { ok: false, status: res.status, reason: `HTTP ${res.status}` };
           const data = JSON.parse(yield res.text());
           return { ok: true, streams: mapApiStreams(data, query.title) };
         } catch (err) {
@@ -765,8 +780,13 @@ function search(query) {
 }
 function getStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, opts) {
   return __async(this, null, function* () {
+    return (yield getStreamResult(tmdbId, mediaType, season, episode, opts)).streams;
+  });
+}
+function getStreamResult(tmdbId, mediaType = "movie", season = 1, episode = 1, opts) {
+  return __async(this, null, function* () {
     if (!tmdbId)
-      return [];
+      return { streams: [], error: "missing_id" };
     const normType = mediaType === "series" || mediaType === "tv" ? "tv" : "movie";
     const s = normType === "tv" ? season || 1 : null;
     const e = normType === "tv" ? episode || 1 : null;
@@ -814,7 +834,7 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       if (result.late) {
         result.late.then((late) => late && late.ok && late.streams.length ? splitVariants(late, 0, opts) : null).then((lateStreams) => {
           if (lateStreams && lateStreams.length) {
-            streamCache.set(cacheKey, sortByQuality(lateStreams), CACHE_TTL_MS);
+            streamCache.set(cacheKey, { streams: sortByQuality(lateStreams) }, CACHE_TTL_MS);
             console.log(`[FlyStream] late result cached: ${lateStreams.length} stream(s) for ${cacheKey}`);
           }
         }).catch(() => {
@@ -822,17 +842,23 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       }
       const streams = sortByQuality(yield splitVariants(result, startedAt, opts));
       const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
-      streamCache.set(cacheKey, streams, ttl);
-      console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
-      return streams;
+      const outcome = { streams };
+      if (!result.ok) {
+        outcome.error = result.status === 403 ? "upstream_forbidden" : "lookup_failed";
+      }
+      streamCache.set(cacheKey, outcome, ttl);
+      if (result.ok)
+        console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
+      return outcome;
     } catch (err) {
       console.error("[FlyStream] getStreams error:", err.message || err);
-      return [];
+      return { streams: [], error: "lookup_failed" };
     }
   });
 }
 module.exports = {
   getStreams,
+  getStreamResult,
   search,
   fetchPageDOM
 };

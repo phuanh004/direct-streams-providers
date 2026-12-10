@@ -180,7 +180,11 @@ async function search(query) {
  * @returns {Promise<Array>} Array of stream objects
  */
 async function getStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, opts) {
-  if (!tmdbId) return [];
+  return (await getStreamResult(tmdbId, mediaType, season, episode, opts)).streams;
+}
+
+async function getStreamResult(tmdbId, mediaType = "movie", season = 1, episode = 1, opts) {
+  if (!tmdbId) return { streams: [], error: "missing_id" };
 
   const normType = mediaType === "series" || mediaType === "tv" ? "tv" : "movie";
   const s = normType === "tv" ? season || 1 : null;
@@ -232,7 +236,7 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
         .then((late) => (late && late.ok && late.streams.length ? splitVariants(late, 0, opts) : null))
         .then((lateStreams) => {
           if (lateStreams && lateStreams.length) {
-            streamCache.set(cacheKey, sortByQuality(lateStreams), CACHE_TTL_MS);
+            streamCache.set(cacheKey, { streams: sortByQuality(lateStreams) }, CACHE_TTL_MS);
             console.log(`[FlyStream] late result cached: ${lateStreams.length} stream(s) for ${cacheKey}`);
           }
         })
@@ -241,17 +245,22 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
 
     const streams = sortByQuality(await splitVariants(result, startedAt, opts));
     const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
-    streamCache.set(cacheKey, streams, ttl);
-    console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
-    return streams;
+    const outcome = { streams };
+    if (!result.ok) {
+      outcome.error = result.status === 403 ? "upstream_forbidden" : "lookup_failed";
+    }
+    streamCache.set(cacheKey, outcome, ttl);
+    if (result.ok) console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
+    return outcome;
   } catch (err) {
     console.error("[FlyStream] getStreams error:", err.message || err);
-    return [];
+    return { streams: [], error: "lookup_failed" };
   }
 }
 
 module.exports = {
   getStreams,
+  getStreamResult,
   search,
   fetchPageDOM,
 };

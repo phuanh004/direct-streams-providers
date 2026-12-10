@@ -100,7 +100,7 @@ async function run() {
       got[tag] = tmdbId;
       return [{ name: tag, url: "https://" + tag + "/1", quality: "1080p", subtitles: [] }];
     };
-    require.cache[p] = { id: p, filename: p, loaded: true, exports: { getStreams, fetchSubtitles: async () => [] } };
+    require.cache[p] = { id: p, filename: p, loaded: true, exports: { getStreams, getStreamResult: async (...args) => ({ streams: await getStreams(...args) }), fetchSubtitles: async () => [] } };
   };
   stub("src/movy/index.js", "movy");
   stub("src/7movies/index.js", "seven");
