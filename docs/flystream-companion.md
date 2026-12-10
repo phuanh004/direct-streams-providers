@@ -338,11 +338,11 @@ Seen 2026-12-08: after days of uptime, every in-page API call from the kept `rob
 
 These are ported from the assistant repo's `ActionBudget`. They limit how much damage a bug or retry storm can do; they are not stealth. A request over a cap is **refused, never queued or retried**.
 
-The defaults are about 4x the busiest real hour and about 10x a normal day, measured on the Pi from 2026-12-03 to 12-10 (peak 8 lookups per hour, 7 to 14 per day).
+The defaults are sized from the Pi's journal for 2026-11-28 to 12-10: busiest hour 19 lookups, busiest day 23, typical day 7 to 18. The lookup hourly cap is 60 because Stremio looks a title up as soon as its detail page opens, before anything plays, so browsing many movie pages counts. Ordinary catalog and search browsing never counts: the add-on has no catalogs.
 
 | Budget | Default (rolling hour / day) | Env override | When over the cap |
 |---|---|---|---|
-| FlyStream API lookups (cache misses only; cache hits and in-flight duplicates are free) | 30 / 150 | `FLYSTREAM_BUDGET_HOURLY`, `FLYSTREAM_BUDGET_DAILY` | `budget_exceeded`; companion route answers 429 |
+| FlyStream API lookups (cache misses only; cache hits and in-flight duplicates are free) | 60 / 150 | `FLYSTREAM_BUDGET_HOURLY`, `FLYSTREAM_BUDGET_DAILY` | `budget_exceeded`; companion route answers 429 |
 | Stremio playlist fetches (`/hls/flystream/media.m3u8`, valid URLs only) | 60 / 300 | `STREMIO_PLAYLIST_BUDGET_HOURLY`, `STREMIO_PLAYLIST_BUDGET_DAILY` | 429 playlist |
 | Automatic session restarts | 3 per day | `FLYSTREAM_RESTARTS_DAILY` | `needs a human` warning |
 
