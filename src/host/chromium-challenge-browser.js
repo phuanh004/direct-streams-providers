@@ -373,8 +373,9 @@ async function restartSession() {
   return startSession();
 }
 
-// Hard caps on upstream work (action-budget.js). Defaults are ~4x the busiest real hour and ~10x
-// a normal day measured on the Pi (2026-12-03..10: peak 8 lookups/hour, 7-14/day).
+// Hard caps on upstream work (action-budget.js), sized from the Pi's journal 2026-11-28..12-10:
+// busiest hour 19 lookups, busiest day 23 (typical 7-18). The lookup hourly cap is 60, not 30,
+// because Stremio looks a title up as soon as its detail page opens, before anything plays.
 // Override deliberately through the environment.
 const env = (typeof process !== "undefined" && process.env) || {};
 const STATE_DIR = env.DSP_STATE_DIR || path.join(os.homedir(), ".config", "dsp");
@@ -403,7 +404,7 @@ const restartsPerDay = positiveInt(env.FLYSTREAM_RESTARTS_DAILY, 3);
 const budgets = {
   "flystream-api": createActionBudget({
     label: "FlyStream API lookups",
-    perHour: positiveInt(env.FLYSTREAM_BUDGET_HOURLY, 30),
+    perHour: positiveInt(env.FLYSTREAM_BUDGET_HOURLY, 60),
     perDay: positiveInt(env.FLYSTREAM_BUDGET_DAILY, 150),
   }),
   "stremio-playlist": createActionBudget({

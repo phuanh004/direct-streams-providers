@@ -117,7 +117,7 @@ const quiet = { log() {}, warn() {} };
       allow: (kind) => {
         assert.strictEqual(kind, "flystream-api");
         spends++;
-        return allowOk ? { ok: true } : { ok: false, reason: "FlyStream API lookups: hourly cap reached (30/30)" };
+        return allowOk ? { ok: true } : { ok: false, reason: "FlyStream API lookups: hourly cap reached (60/60)" };
       },
       execute: async () => {
         executes++;
