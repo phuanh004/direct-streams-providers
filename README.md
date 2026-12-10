@@ -127,11 +127,20 @@ Install on your device:
   http://<your-host>.local:7070/manifest.json
   ```
   WuPlay calls the add-on from the TV, so a LAN address works; use the hostname so the add-on survives IP changes.
-- **Stremio**: In the Stremio search bar, paste:
+- **Stremio**: Under **Addons → Add addon**, paste the Stremio build of the manifest:
   ```text
-  http://<your-ip>:7070/manifest.json
+  http://<your-ip>:7070/stremio/manifest.json
   ```
-  Or click `stremio://<your-ip>:7070/manifest.json`.
+  FlyStream in Stremio also needs the companion's HTTPS listener. Stremio's built-in HLS proxy turns a query-less playlist URI into `….tsnull` (404), and it can only fetch `https://`. Self-signed certificates are fine:
+  ```bash
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=dsp-companion" \
+    -keyout ~/.config/dsp/key.pem -out ~/.config/dsp/cert.pem
+  # .env
+  STREMIO_HLS_HTTPS_PORT=7443
+  HTTPS_CERT=/home/<user>/.config/dsp/cert.pem
+  HTTPS_KEY=/home/<user>/.config/dsp/key.pem
+  ```
+  FlyStream rows from `/stremio/` then point at `https://<your-ip>:7443/hls/flystream/media.m3u8`. This route is LAN-only and accepts FlyStream playlist URLs only. Keep WuPlay on the root `/manifest.json`, whose rows are unchanged.
 
 ---
 

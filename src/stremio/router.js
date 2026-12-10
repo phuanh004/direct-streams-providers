@@ -21,6 +21,22 @@ const { CORS_HEADERS } = require("./http-constants");
 const { handleSubtitleProxy } = require("./subtitle-proxy");
 const { companionAllowed } = require("./client-address-private-network-check");
 const { VARIANT_PATH, resolveVariantUrl, renderVariantPlaylist } = require("../shared/hls-variant-playlist");
+const { fetchWithTimeout } = require("../shared/provider-utils");
+const {
+  MEDIA_PATH: STREMIO_MEDIA_PATH,
+  httpsBaseFrom,
+  stremioRowUrl,
+  serveMediaPlaylist,
+} = require("../shared/hls-stremio-proxy-safe-playlist");
+
+// Stremio's own HLS proxy mangles FlyStream's query-less URIs and cannot fetch http:// origins
+// (see shared/hls-stremio-proxy-safe-playlist.js). Stremio installs the add-on from
+// /stremio/manifest.json; in that mode FlyStream rows point at the HTTPS listener's media route.
+// Every other client (WuPlay, Nuvio) keeps the root manifest and byte-identical rows.
+const STREMIO_PREFIX = "/stremio";
+const STREMIO_HLS_HTTPS_PORT =
+  typeof process !== "undefined" && process.env ? process.env.STREMIO_HLS_HTTPS_PORT || "" : "";
+const STREMIO_MEDIA_TIMEOUT_MS = 15000;
 
 // Companion responses carry live session cookies: no CORS headers (Nuvio's native fetch does not
 // need them, and `Access-Control-Allow-Origin: *` would let any web page a LAN browser opens read
@@ -36,7 +52,13 @@ function companionMeta(query) {
   return { title, imdbId, year };
 }
 
-const COMPANION_PATHS = new Set(["/companion/flystream", "/api/flystream/streams", "/companion/flystream/cookies"]);
+// The Stremio media route fetches FlyStream with forwarded cookies, so it is LAN-only too.
+const COMPANION_PATHS = new Set([
+  "/companion/flystream",
+  "/api/flystream/streams",
+  "/companion/flystream/cookies",
+  STREMIO_MEDIA_PATH,
+]);
 
 // Read-through file cache keyed by path, invalidated by mtime: one stat() per request instead of
 // a full read + parse (+ regex rewrite for providers). A rebuild (new mtime) is picked up live.
@@ -68,6 +90,18 @@ function getManifestBody() {
   });
   return body || JSON.stringify(MANIFEST, null, 2);
 }
+
+// Stremio-mode manifest: its own id so it can sit next to the root install without clashing.
+const STREMIO_MANIFEST_BODY = () =>
+  JSON.stringify(
+    Object.assign({}, MANIFEST, {
+      id: MANIFEST.id + ".stremio",
+      name: MANIFEST.name + " (Stremio)",
+      description: MANIFEST.description + ". Stremio build: FlyStream HLS served through the companion's HTTPS route.",
+    }),
+    null,
+    2
+  );
 
 // Serve-time companion URL injection; tracked provider files never carry LAN addresses.
 // Throws if the build output no longer has the marker, so a bundler change cannot silently
@@ -180,7 +214,7 @@ function mapSubtitles(rawSubs, baseUrl) {
  * response) maps each distinct array once, so S streams x T subtitles cost O(S + T)
  * instead of O(S x T) mapping work and allocations.
  */
-function toStremioStream(s, providerTag, baseUrl, subMemo) {
+function toStremioStream(s, providerTag, baseUrl, subMemo, httpsBase) {
   let subtitles = [];
   if (Array.isArray(s.subtitles)) {
     subtitles = subMemo ? subMemo.get(s.subtitles) : undefined;
@@ -196,7 +230,7 @@ function toStremioStream(s, providerTag, baseUrl, subMemo) {
   return {
     name: `[DirectStreams]\n${s.name || providerTag}`,
     title: `${s.title || s.quality || "Stream"}\n${directTag}${subCount}`,
-    url: resolveVariantUrl(s.url, baseUrl),
+    url: httpsBase && providerTag === "FlyStream" ? stremioRowUrl(s.url, httpsBase) : resolveVariantUrl(s.url, baseUrl),
     behaviorHints: s.behaviorHints || {
       notWebReady: true,
       proxyHeaders: {
@@ -210,16 +244,16 @@ function toStremioStream(s, providerTag, baseUrl, subMemo) {
 /**
  * Handles stream requests for /stream/:type/:id.json
  */
-function handleStreams(type, rawId, baseUrl) {
-  const key = `${type}|${rawId}|${baseUrl}`;
+function handleStreams(type, rawId, baseUrl, httpsBase) {
+  const key = `${type}|${rawId}|${baseUrl}|${httpsBase || ""}`;
   const pending = inflightStreams.get(key);
   if (pending) return pending;
-  const work = resolveStreams(type, rawId, baseUrl).finally(() => inflightStreams.delete(key));
+  const work = resolveStreams(type, rawId, baseUrl, httpsBase).finally(() => inflightStreams.delete(key));
   inflightStreams.set(key, work);
   return work;
 }
 
-async function resolveStreams(type, rawId, baseUrl) {
+async function resolveStreams(type, rawId, baseUrl, httpsBase) {
   try {
     const normType = type === "series" || type === "tv" ? "tv" : "movie";
     const { season, episode } = parseIdParams(rawId);
@@ -242,7 +276,7 @@ async function resolveStreams(type, rawId, baseUrl) {
       const list = results[i];
       if (!Array.isArray(list)) continue;
       for (const s of list) {
-        streams.push(toStremioStream(s, PROVIDERS[i].tag, baseUrl, subMemo));
+        streams.push(toStremioStream(s, PROVIDERS[i].tag, baseUrl, subMemo, httpsBase));
       }
     }
 
@@ -298,6 +332,17 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
     return { status: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: "Malformed path" }) };
   }
 
+  // Stremio mode: /stremio/manifest.json, /stremio/stream/..., /stremio/subtitles/...
+  let httpsBase = null;
+  if (cleanPath === STREMIO_PREFIX || cleanPath.indexOf(STREMIO_PREFIX + "/") === 0) {
+    cleanPath = cleanPath.slice(STREMIO_PREFIX.length) || "/";
+    if (cleanPath === "/" || cleanPath === "/manifest.json") {
+      return { status: 200, headers: CORS_HEADERS, body: STREMIO_MANIFEST_BODY() };
+    }
+    httpsBase = httpsBaseFrom(baseUrl, STREMIO_HLS_HTTPS_PORT);
+    if (!httpsBase) console.warn("[StremioRouter] /stremio request without STREMIO_HLS_HTTPS_PORT; FlyStream rows unchanged");
+  }
+
   // Route 1: Root or manifest (dual compatibility for Stremio and Nuvio plugin manifest)
   if (cleanPath === "" || cleanPath === "/" || cleanPath === "/manifest.json") {
     return { status: 200, headers: CORS_HEADERS, body: getManifestBody() };
@@ -326,7 +371,7 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
   if (streamMatch) {
     const type = streamMatch[1];
     const id = streamMatch[2];
-    const result = await handleStreams(type, id, baseUrl);
+    const result = await handleStreams(type, id, baseUrl, httpsBase);
     return {
       status: 200,
       headers: CORS_HEADERS,
@@ -378,6 +423,21 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
     return {
       status: r.status,
       headers: { ...CORS_HEADERS, "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" },
+      body: r.body,
+    };
+  }
+
+  // Route 5c: Stremio-safe FlyStream playlist (fetches upstream with the forwarded headers).
+  if (cleanPath === STREMIO_MEDIA_PATH) {
+    const r = await serveMediaPlaylist(
+      query,
+      requestInfo.headers || {},
+      httpsBaseFrom(baseUrl, STREMIO_HLS_HTTPS_PORT),
+      (url, init) => fetchWithTimeout(url, init, STREMIO_MEDIA_TIMEOUT_MS, "FlyStream playlist")
+    );
+    return {
+      status: r.status,
+      headers: { "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" },
       body: r.body,
     };
   }
