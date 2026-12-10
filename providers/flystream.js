@@ -168,6 +168,12 @@ var require_provider_utils = __commonJS({
       delete(key) {
         this.map.delete(key);
       }
+      // Drops every entry whose value matches `pred`. O(n).
+      deleteWhere(pred) {
+        for (const [key, entry] of this.map)
+          if (pred(entry.value))
+            this.map.delete(key);
+      }
       get size() {
         return this.map.size;
       }
@@ -305,13 +311,42 @@ ${details || "Direct HLS Stream"}`,
     var BROWSER_ORIGIN_PAGE = API_BASE + "/robots.txt";
     function inPageFetchJs(path, hardTimeoutMs) {
       const cap = Number(hardTimeoutMs) || BROWSER_HARD_TIMEOUT_MS;
-      return "(async () => { const ac = typeof AbortController === 'function' ? new AbortController() : null; const t = ac ? setTimeout(() => ac.abort(), " + cap + ") : null; try { const r = await fetch(" + JSON.stringify(path) + ", { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal: ac ? ac.signal : undefined }); return JSON.stringify({ status: r.status, body: await r.text() }); } finally { if (t) clearTimeout(t); } })()";
+      return "(async () => { const ac = typeof AbortController === 'function' ? new AbortController() : null; const t = ac ? setTimeout(() => ac.abort(), " + cap + ") : null; try { const r = await fetch(" + JSON.stringify(path) + ", { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal: ac ? ac.signal : undefined }); return JSON.stringify({ status: r.status, ct: r.headers.get('content-type') || '', body: await r.text() }); } finally { if (t) clearTimeout(t); } })()";
+    }
+    function describeRefusal(res) {
+      const body = typeof res.body === "string" ? res.body : "";
+      const ct = String(res.ct || "").split(";")[0].trim() || "unknown type";
+      let what = "";
+      try {
+        const j = JSON.parse(body);
+        what = j && typeof j === "object" ? String(j.error || j.message || j.detail || "").slice(0, 60) : "";
+        if (what)
+          what = "error=" + what;
+      } catch (_) {
+        const m = /<title[^>]*>([^<]{0,200})<\/title>/i.exec(body);
+        if (m)
+          what = "title=" + m[1].trim().slice(0, 60);
+      }
+      return (ct + (what ? " " + what : "") + " len=" + body.length).replace(/[\r\n\t]+/g, " ");
+    }
+    var CHECKPOINT_RE = /captcha|turnstile|verify (?:that )?you are (?:a )?human|are you a robot|human verification/i;
+    function isCheckpoint(res) {
+      return CHECKPOINT_RE.test(typeof res.body === "string" ? res.body.slice(0, 2e4) : "");
     }
     function parseBrowserResult(cb, r, title) {
       return __async(this, null, function* () {
         const res = JSON.parse(String(r && r.result || ""));
-        if (res.status !== 200)
-          return { ok: false, status: res.status, reason: `browser HTTP ${res.status}` };
+        if (res.status !== 200) {
+          const reason = `browser HTTP ${res.status} (${describeRefusal(res)})`;
+          if (res.status === 403 && isCheckpoint(res)) {
+            console.warn("[FlyStream] refusal is an interactive checkpoint; automatic recovery skipped, needs a human: " + reason);
+            return { ok: false, status: res.status, reason: reason + " [checkpoint]" };
+          }
+          const recovery = res.status === 403 && typeof cb.recover === "function" ? cb.recover("API " + reason) : null;
+          return recovery ? { ok: false, status: res.status, reason, recovery } : { ok: false, status: res.status, reason };
+        }
+        if (typeof cb.noteSessionOk === "function")
+          cb.noteSessionOk();
         const cookie = r && r.cookies || (typeof cb.getCookies === "function" ? yield cb.getCookies() : "");
         const userAgent = r && r.userAgent || (typeof cb.getUserAgent === "function" ? yield cb.getUserAgent() : BROWSER_UA2);
         return { ok: true, streams: mapApiStreams(JSON.parse(res.body), title, { cookie, userAgent }), via: "browser" };
@@ -319,6 +354,11 @@ ${details || "Direct HLS Stream"}`,
     }
     function fetchViaHostBrowser(cb, url, title, timeoutMs) {
       return __async(this, null, function* () {
+        if (typeof cb.allow === "function") {
+          const spend = cb.allow("flystream-api");
+          if (spend && spend.ok === false)
+            return { ok: false, status: 429, reason: "budget: " + spend.reason, budget: true };
+        }
         const budget = timeoutMs || BROWSER_API_TIMEOUT_MS;
         const hardCap = Math.max(budget * 3, BROWSER_HARD_TIMEOUT_MS);
         const work = Promise.resolve().then(
@@ -428,6 +468,8 @@ ${details || "Direct HLS Stream"}`,
     module2.exports = {
       API_BASE,
       BROWSER_ORIGIN_PAGE,
+      describeRefusal,
+      isCheckpoint,
       PLAYBACK_HEADERS,
       randomViewerId,
       buildApiParams,
@@ -831,6 +873,17 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       }, opts);
       if (!result.ok)
         console.warn(`[FlyStream] API call failed (${result.reason}) for ${cacheKey}`);
+      if (result.recovery && !(opts && opts.afterRecovery)) {
+        result.recovery.then((recovered) => {
+          if (!recovered)
+            return null;
+          streamCache.deleteWhere((v) => v && v.error === "upstream_forbidden");
+          return resolveStreams(tmdbId, normType, s, e, cacheKey, Object.assign({}, opts, { afterRecovery: true })).then(
+            (o) => console.log(`[FlyStream] retry after session recovery: ${o.error || o.streams.length + " stream(s)"} for ${cacheKey}`)
+          );
+        }).catch(() => {
+        });
+      }
       if (result.late) {
         result.late.then((late) => late && late.ok && late.streams.length ? splitVariants(late, 0, opts) : null).then((lateStreams) => {
           if (lateStreams && lateStreams.length) {
@@ -844,7 +897,7 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
       const outcome = { streams };
       if (!result.ok) {
-        outcome.error = result.status === 403 ? "upstream_forbidden" : "lookup_failed";
+        outcome.error = result.budget ? "budget_exceeded" : result.status === 403 ? "upstream_forbidden" : "lookup_failed";
       }
       streamCache.set(cacheKey, outcome, ttl);
       if (result.ok)

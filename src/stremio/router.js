@@ -399,7 +399,7 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
       : { streams: [], error: "missing_id" };
     if (result.error) {
       return {
-        status: result.error === "missing_id" ? 400 : 502,
+        status: result.error === "missing_id" ? 400 : result.error === "budget_exceeded" ? 429 : 502,
         headers: COMPANION_HEADERS,
         body: JSON.stringify({ ok: false, streams: [], error: result.error }),
       };
@@ -433,7 +433,11 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
       query,
       requestInfo.headers || {},
       httpsBaseFrom(baseUrl, STREMIO_HLS_HTTPS_PORT),
-      (url, init) => fetchWithTimeout(url, init, STREMIO_MEDIA_TIMEOUT_MS, "FlyStream playlist")
+      (url, init) => fetchWithTimeout(url, init, STREMIO_MEDIA_TIMEOUT_MS, "FlyStream playlist"),
+      () => {
+        const cb = typeof challengeBrowser !== "undefined" ? challengeBrowser : null;
+        return cb && typeof cb.allow === "function" ? cb.allow("stremio-playlist") : { ok: true };
+      }
     );
     return {
       status: r.status,

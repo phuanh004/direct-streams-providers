@@ -78,11 +78,13 @@ if (enableBrowser) {
     // Warm the site (passes its bot check), then open the kept tab the API calls run in, so the
     // first request after a restart does not pay for that page load inside its 7 s budget.
     const { BROWSER_ORIGIN_PAGE } = require("./src/flystream/flystream-api-streams");
-    browserHost
-      .warmUp("https://flystream.net/")
-      .then(() => browserHost.execute(BROWSER_ORIGIN_PAGE, { reuse: true, evaluateJs: "document.title", timeoutMs: 30000 }))
-      .then(() => console.log("[ChallengeBrowser] API tab ready"))
-      .catch((err) => console.warn("[ChallengeBrowser] API tab warm-up failed:", err.message || err));
+    // Same sequence the automatic session recovery re-runs after a site-wide 403 (#1044).
+    browserHost.startSession({ warmUrl: "https://flystream.net/", keepUrl: BROWSER_ORIGIN_PAGE });
+    // Operator trigger for the real recovery path: `systemctl kill --kill-whom=main -s USR2 direct-streams-providers`
+    // (--kill-whom=main: by default systemd signals every process in the unit, and Chromium dies on USR2)..
+    process.on("SIGUSR2", () => {
+      browserHost.recover("SIGUSR2 (manual)", { manual: true }).then((ok) => console.log("[ChallengeBrowser] manual recovery ->", ok));
+    });
     const shutdown = () => browserHost.close().finally(() => process.exit(0));
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);
