@@ -329,11 +329,19 @@ ${details || "Direct HLS Stream"}`,
       }
       return (ct + (what ? " " + what : "") + " len=" + body.length).replace(/[\r\n\t]+/g, " ");
     }
+    var CHECKPOINT_RE = /captcha|turnstile|verify (?:that )?you are (?:a )?human|are you a robot|human verification/i;
+    function isCheckpoint(res) {
+      return CHECKPOINT_RE.test(typeof res.body === "string" ? res.body.slice(0, 2e4) : "");
+    }
     function parseBrowserResult(cb, r, title) {
       return __async(this, null, function* () {
         const res = JSON.parse(String(r && r.result || ""));
         if (res.status !== 200) {
           const reason = `browser HTTP ${res.status} (${describeRefusal(res)})`;
+          if (res.status === 403 && isCheckpoint(res)) {
+            console.warn("[FlyStream] refusal is an interactive checkpoint; automatic recovery skipped, needs a human: " + reason);
+            return { ok: false, status: res.status, reason: reason + " [checkpoint]" };
+          }
           const recovery = res.status === 403 && typeof cb.recover === "function" ? cb.recover("API " + reason) : null;
           return recovery ? { ok: false, status: res.status, reason, recovery } : { ok: false, status: res.status, reason };
         }
@@ -456,6 +464,7 @@ ${details || "Direct HLS Stream"}`,
       API_BASE,
       BROWSER_ORIGIN_PAGE,
       describeRefusal,
+      isCheckpoint,
       PLAYBACK_HEADERS,
       randomViewerId,
       buildApiParams,

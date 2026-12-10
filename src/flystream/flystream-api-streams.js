@@ -190,6 +190,15 @@ function describeRefusal(res) {
   return (ct + (what ? " " + what : "") + " len=" + body.length).replace(/[\r\n\t]+/g, " ");
 }
 
+// An interactive checkpoint (CAPTCHA, "verify you are human") is a person's decision, not a stale
+// session: the companion never solves or retries past one (my-assistant-llm R13). Such a refusal
+// gets no automatic restart, only a log line asking for a human.
+const CHECKPOINT_RE = /captcha|turnstile|verify (?:that )?you are (?:a )?human|are you a robot|human verification/i;
+
+function isCheckpoint(res) {
+  return CHECKPOINT_RE.test(typeof res.body === "string" ? res.body.slice(0, 20000) : "");
+}
+
 async function parseBrowserResult(cb, r, title) {
   const res = JSON.parse(String((r && r.result) || ""));
   if (res.status !== 200) {
@@ -197,6 +206,10 @@ async function parseBrowserResult(cb, r, title) {
     // A 403 from the kept tab has so far meant the whole session is refused (every title), and
     // only a browser restart cleared it: ask the host to rebuild the session in the background.
     // Hosts without recover() (Nuvio, QuickJS, SkyStream) are unaffected.
+    if (res.status === 403 && isCheckpoint(res)) {
+      console.warn("[FlyStream] refusal is an interactive checkpoint; automatic recovery skipped, needs a human: " + reason);
+      return { ok: false, status: res.status, reason: reason + " [checkpoint]" };
+    }
     const recovery = res.status === 403 && typeof cb.recover === "function" ? cb.recover("API " + reason) : null;
     return recovery ? { ok: false, status: res.status, reason, recovery } : { ok: false, status: res.status, reason };
   }
@@ -350,6 +363,7 @@ module.exports = {
   API_BASE,
   BROWSER_ORIGIN_PAGE,
   describeRefusal,
+  isCheckpoint,
   PLAYBACK_HEADERS,
   randomViewerId,
   buildApiParams,

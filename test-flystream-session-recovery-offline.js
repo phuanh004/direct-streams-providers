@@ -86,7 +86,9 @@ const tick = () => new Promise((r) => setImmediate(r));
   global.challengeBrowser = {
     execute: async () => ({
       status: 200,
-      result: mode === "403"
+      result: mode === "captcha"
+        ? JSON.stringify({ status: 403, ct: "text/html", body: "<title>Just a moment</title><div class=cf-turnstile></div>" })
+        : mode === "403"
         ? JSON.stringify({ status: 403, ct: "text/html", body: "<title>Forbidden</title>" })
         : JSON.stringify({ status: 200, ct: "application/json", body: okBody }),
       cookies: "c=1",
@@ -120,6 +122,14 @@ const tick = () => new Promise((r) => setImmediate(r));
     assert.deepStrictEqual(after.streams.map((s) => s.url), ["https://flystream.net/hls/ok.m3u8"]);
     assert.ok(okNotes >= 1, "a successful call resets the host backoff");
     assert.ok(logs.some((l) => /retry after session recovery: 1 stream\(s\)/.test(l)));
+
+    // An interactive checkpoint never triggers a restart (R13: stop and tell a human).
+    mode = "captcha";
+    const before = recoverCalls;
+    const cp = await fly.getStreamResult("900004", "movie", 1, 1, { meta });
+    assert.strictEqual(cp.error, "upstream_forbidden");
+    assert.strictEqual(recoverCalls, before, "no recovery for a CAPTCHA page");
+    assert.ok(logs.some((l) => /interactive checkpoint; automatic recovery skipped/.test(l)));
 
     // Host without recover(): a 403 is still reported, nothing else happens.
     mode = "403";

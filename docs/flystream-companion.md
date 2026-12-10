@@ -310,3 +310,27 @@ curl -s http://<companion-host>.local:7070/providers/flystream.js | grep BUILD_C
 
 WuPlay keeps its add-ons in the cloud profile (config.wuplay.app); update the add-on URL there when the address changes.
 
+
+## 10. Session Recovery (HTTP 403 from the kept tab)
+
+Seen 2026-12-08: after days of uptime, every in-page API call from the kept `robots.txt` tab got HTTP 403, for every title, until the service was restarted (my-assistant-llm#1044). Other FlyStream scrapers (PlayTorrio, hostreamio, Dizzy-v3, Flick) have no handling for this. They call the API over plain HTTP and treat a non-200 as no streams.
+
+What the companion does now:
+- **One recovery, the startup sequence.** A 403 from the kept tab asks the browser host to `recover()`:
+  1. close the browser;
+  2. relaunch it on the same persistent profile;
+  3. warm up on the home page;
+  4. reopen the kept tab.
+  
+  This is exactly what a manual restart does, and nothing else. The request that hit the 403 still answers `upstream_forbidden`; the recovery runs in the background (about 12 s on the Pi).
+- **Bounded.**
+  - Single-flight: many 403s share one recovery.
+  - Backoff: if the 403 persists, the next recovery waits 5, then 10, 20, 40 and 60 min (cap).
+  - The first successful call resets the backoff.
+  - A log line `previous recovery did not restore lookups` marks a refusal that a restart does not fix.
+- **After a recovery,** cached `upstream_forbidden` answers are dropped and the failed title is looked up once more.
+- **Checkpoints stop.** A refusal page that is an interactive checkpoint (CAPTCHA, Turnstile, "verify you are human") never triggers a restart. The log says `needs a human`. The companion does not solve or retry past it.
+- **Every refusal is logged** with a cookie-free description (content type, HTML `<title>` or JSON `error`, length), so the next occurrence shows whether it is an expired session or a new site rule.
+- **Manual trigger** (same code path): `sudo systemctl kill -s USR2 direct-streams-providers`. The journal shows `[SessionRecovery] restarting browser session`, the warm-up, `API tab ready`, then `restart finished`.
+
+Code: `src/host/challenge-browser-session-recovery.js`, `src/host/chromium-challenge-browser.js` (`startSession`, `recover`), `src/flystream/flystream-api-streams.js`. Test: `test-flystream-session-recovery-offline.js`.
