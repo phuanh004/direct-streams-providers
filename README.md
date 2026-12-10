@@ -106,8 +106,16 @@ https://raw.githubusercontent.com/phuanh004/direct-streams-providers/refs/heads/
 |---|---|---|---|---|
 | **Nuvio + GitHub manifest** (*Settings → Plugins*) | **Works** | **Works** | `0` streams | Runs 100% on the TV/phone/PC. FlyStream needs the companion's browser cookies. |
 | **Nuvio + Companion manifest**, companion **off / away from home** | **Still works** | **Still works** | `0` streams | Cached `7movies.js` and `movy.js` still run directly; only updates and FlyStream need the companion. |
-| **WuPlay / Stremio** pointing at LAN companion (`:7070`) | Down if off | Down if off | Down if off | Stremio/WuPlay query the server for every stream & subtitle request. |
+| **WuPlay** (`/manifest.json`) / **Stremio** (`/stremio/manifest.json`) pointing at LAN companion (`:7070`) | Down if off | Down if off | Down if off | Stremio/WuPlay query the server for every stream & subtitle request. Stremio's FlyStream also needs the HTTPS listener (`:7443`). |
 | **WuPlay / Stremio** on **Cloudflare Workers** (`worker.js`) | **Works** | **Works** | `0` streams | Works globally with no Pi (incl. IMDb→TMDB + subtitle proxy); Workers cannot run Chromium for FlyStream. |
+
+Client check on an Onn 4K Plus (Android TV 14), 2026-12-10, FlyStream S1 2160p, *Godzilla x Kong: The New Empire*:
+
+| Client | Install | FlyStream rows | 4K playback |
+|---|---|---|---|
+| WuPlay 0.9.6-beta | `/manifest.json` | 4 | plays (3840×2160 decoder, first frame rendered) |
+| Stremio 1.10.4 | `/stremio/manifest.json` + `:7443` | 4 | plays (3840×2160 decoder, progress advancing) |
+| Nuvio TV 1.2.0-beta.6 | plugin from the companion | 4 | plays (3840×2160 decoder, progress advancing) |
 
 ---
 

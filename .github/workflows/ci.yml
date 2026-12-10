@@ -1,0 +1,47 @@
+# Offline checks for every PR and every push to main. No network tests (FlyStream, Movy and
+# 7Movies need live sites and the Pi's browser), no secrets.
+# Versions checked with Context7 on 2026-12-10: actions/checkout v7, actions/setup-node v7,
+# ubuntu-26.04-arm (arm64, the Pi's architecture; free for public repos). Node 26 matches the Pi.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          package-manager-cache: false  # one small dev dependency (esbuild); a cache does not pay off
+
+      # Optional deps (patchright, playwright-core) are the Pi's browser; offline tests do not use them.
+      - name: Install
+        run: npm ci --omit=optional --no-audit --no-fund
+
+      - name: Syntax check
+        run: git ls-files '*.js' | xargs -n1 node --check
+
+      - name: Offline tests
+        run: npm run test:offline
+
+      # providers/*.js are committed bundles served to Nuvio; a source change without a rebuild fails here.
+      - name: Bundles match sources
+        run: |
+          node build.js
+          git diff --exit-code -- providers/
