@@ -10,20 +10,27 @@
  * Policy (Anh, 2026-12-10): try to fix it ONCE, on the first 403 of an episode, not
  * automatically at any time.
  *   - first 403 with no fix tried yet: one restart (single-flight: concurrent 403s share it);
- *   - 403 again after that restart: no further automatic restart. A warning (at most every
+ *   - 403 again after that restart: no immediate restart. A warning (at most every
  *     WARN_EVERY_MS) says the refusal persists and a person is needed;
+ *   - stuck too long: a 403 at least `recheckAfterMs` (default 6 h) after the episode's last
+ *     attempt, automatic or manual, gets one more automatic try ("recheck"). Few attempts a day,
+ *     not a cycle; the daily cap still applies;
+ *   - every log line names the episode and the trigger (first-403 / recheck / manual), and a
+ *     manual retry counts as the episode's latest attempt, so the two coordinate;
  *   - the first successful API call (`noteOk`) ends the episode, so a later, separate 403 gets
  *     its own single try;
  *   - outer bound: at most `restartBudget` automatic restarts per rolling 24 h (default 3,
  *     persisted by the host so a crash loop cannot reset it);
- *   - manual (`recover(reason, { manual: true })`, SIGUSR2): an operator's explicit request,
- *     always runs and does not spend the automatic budget;
+ *   - manual (`recover(reason, { manual: true })`, SIGUSR2): forced. An operator's explicit
+ *     request always runs its own restart (after one already in flight), ignores the episode
+ *     state and the cap, and does not spend the automatic budget. Automatic attempts can be missed;
  *   - `recover()` resolves true when a restart ran and finished, false when it was skipped or
  *     failed. It never rejects.
  * Time O(1) per call; space O(1).
  */
 
 const WARN_EVERY_MS = 5 * 60 * 1000;
+const RECHECK_AFTER_MS = 6 * 60 * 60 * 1000;
 
 /**
  * @param {object} deps
@@ -31,14 +38,19 @@ const WARN_EVERY_MS = 5 * 60 * 1000;
  * @param {function(): number} [deps.now] clock (tests)
  * @param {object} [deps.log] console-like logger
  * @param {object} [deps.restartBudget] action budget ({ trySpend }) for automatic restarts
+ * @param {number} [deps.recheckAfterMs] stuck-episode re-check interval (default 6 h)
  */
 function createSessionRecovery(deps) {
   const restart = deps.restart;
   const now = deps.now || Date.now;
   const log = deps.log || console;
   let inflight = null;
-  let tried = false; // an automatic restart already ran in this episode
-  let triedAt = 0;
+  const recheckAfterMs = deps.recheckAfterMs > 0 ? deps.recheckAfterMs : RECHECK_AFTER_MS;
+  let tried = false; // a restart (auto or manual) already ran in this episode
+  let triedAt = 0; // last attempt in this episode
+  let lastTrigger = "";
+  let episode = 0; // increments when a new episode starts
+  let attemptsInEpisode = 0;
   let lastWarnAt = 0;
   const listeners = [];
 
@@ -47,17 +59,30 @@ function createSessionRecovery(deps) {
   }
 
   // Throttled "still refused" warning; the reason carries the refusal description.
+  function tag() {
+    return `[SessionRecovery] episode #${episode}`;
+  }
+
   function warnStuck(reason, why) {
     const t = now();
     if (t - lastWarnAt < WARN_EVERY_MS) return;
     lastWarnAt = t;
-    log.warn(`[SessionRecovery] ${why}; not restarting automatically, needs a human. ` +
-      `Latest refusal: ${reason || "unspecified"}. ` +
-      "Check the refusal, then `sudo systemctl kill -s USR2 direct-streams-providers` to retry by hand.");
+    const next = tried ? ` Next automatic re-check: first 403 after ${fmt(triedAt + recheckAfterMs)}.` : "";
+    log.warn(`${tag()} ${why}; not restarting now, needs a human. ` +
+      `Latest refusal: ${reason || "unspecified"}.${next} ` +
+      "Retry by hand: `sudo systemctl kill --kill-whom=main -s USR2 direct-streams-providers`.");
   }
 
-  function run(reason, manual) {
-    log.warn(`[SessionRecovery] restarting browser session${manual ? " (manual)" : " (first 403 of this episode)"}: ${reason || "unspecified"}`);
+  function run(reason, trigger) {
+    if (!tried) {
+      episode++;
+      attemptsInEpisode = 0;
+    }
+    tried = true;
+    triedAt = now();
+    lastTrigger = trigger;
+    attemptsInEpisode++;
+    log.warn(`${tag()} attempt ${attemptsInEpisode} trigger=${trigger}: restarting browser session (${reason || "unspecified"})`);
     const started = now();
     inflight = Promise.resolve()
       .then(restart)
@@ -68,7 +93,7 @@ function createSessionRecovery(deps) {
       })
       .then((ok) => {
         inflight = null;
-        log.warn(`[SessionRecovery] restart ${ok ? "finished" : "failed"} in ${now() - started}ms`);
+        log.warn(`${tag()} attempt ${attemptsInEpisode} trigger=${trigger}: restart ${ok ? "finished" : "failed"} in ${now() - started}ms`);
         if (ok) for (const fn of listeners) { try { fn(); } catch (_) {} }
         return ok;
       });
@@ -77,10 +102,16 @@ function createSessionRecovery(deps) {
 
   function recover(reason, opts) {
     const manual = !!(opts && opts.manual);
+    // Manual is forced: it always runs its own restart, after any one already in flight.
+    // Automatic attempts can be missed: they share an in-flight restart or are skipped below.
+    if (manual) {
+      if (inflight) return inflight.then(() => recover(reason, opts));
+      return run(reason, "manual");
+    }
     if (inflight) return inflight;
-    if (manual) return run(reason, true);
-    if (tried) {
-      warnStuck(reason, `403 persists after the automatic restart at ${fmt(triedAt)}`);
+    const recheck = tried && now() - triedAt >= recheckAfterMs;
+    if (tried && !recheck) {
+      warnStuck(reason, `403 persists after attempt ${attemptsInEpisode} (trigger=${lastTrigger}) at ${fmt(triedAt)}`);
       return Promise.resolve(false);
     }
     if (deps.restartBudget) {
@@ -90,15 +121,15 @@ function createSessionRecovery(deps) {
         return Promise.resolve(false);
       }
     }
-    tried = true;
-    triedAt = now();
-    return run(reason, false);
+    return run(reason, recheck ? "recheck" : "first-403");
   }
 
   function noteOk() {
-    if (tried) log.log(`[SessionRecovery] lookups restored; episode that began with the restart at ${fmt(triedAt)} is over`);
+    if (tried) log.log(`${tag()} over: lookups restored after ${attemptsInEpisode} attempt(s), last trigger=${lastTrigger} at ${fmt(triedAt)}`);
     tried = false;
     triedAt = 0;
+    lastTrigger = "";
+    attemptsInEpisode = 0;
     lastWarnAt = 0;
   }
 
@@ -108,10 +139,10 @@ function createSessionRecovery(deps) {
   }
 
   function state() {
-    return { tried, triedAt, inflight: !!inflight };
+    return { episode, tried, triedAt, lastTrigger, attemptsInEpisode, inflight: !!inflight };
   }
 
   return { recover, noteOk, onRecovered, state };
 }
 
-module.exports = { createSessionRecovery, WARN_EVERY_MS };
+module.exports = { createSessionRecovery, WARN_EVERY_MS, RECHECK_AFTER_MS };

@@ -421,7 +421,8 @@ const restartBudget = createActionBudget({
   onChange: saveRestartStamps,
 });
 
-const recovery = createSessionRecovery({ restart: restartSession, restartBudget });
+const recheckHours = positiveInt(env.FLYSTREAM_RECHECK_HOURS, 6);
+const recovery = createSessionRecovery({ restart: restartSession, restartBudget, recheckAfterMs: recheckHours * 60 * 60 * 1000 });
 
 /**
  * Spends one unit of the named budget. Returns { ok: true } or { ok: false, reason }; the caller

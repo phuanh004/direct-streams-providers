@@ -80,7 +80,8 @@ if (enableBrowser) {
     const { BROWSER_ORIGIN_PAGE } = require("./src/flystream/flystream-api-streams");
     // Same sequence the automatic session recovery re-runs after a site-wide 403 (#1044).
     browserHost.startSession({ warmUrl: "https://flystream.net/", keepUrl: BROWSER_ORIGIN_PAGE });
-    // Operator trigger for the real recovery path: `systemctl kill -s USR2 direct-streams-providers`.
+    // Operator trigger for the real recovery path: `systemctl kill --kill-whom=main -s USR2 direct-streams-providers`
+    // (--kill-whom=main: by default systemd signals every process in the unit, and Chromium dies on USR2)..
     process.on("SIGUSR2", () => {
       browserHost.recover("SIGUSR2 (manual)", { manual: true }).then((ok) => console.log("[ChallengeBrowser] manual recovery ->", ok));
     });

@@ -30,7 +30,24 @@ const tick = () => new Promise((r) => setImmediate(r));
     assert.deepStrictEqual(await Promise.all(ps), Array(8).fill(true));
     assert.strictEqual(rec.state().inflight, false);
   }
-  console.log("✓ concurrent 403s share one restart");
+  // Manual is forced: during an in-flight automatic restart it waits, then runs its own.
+  {
+    let restarts = 0;
+    let release;
+    const rec = createSessionRecovery({ restart: () => new Promise((r) => { restarts++; release = r; }), log: quiet });
+    const auto = rec.recover("403");
+    const manual = rec.recover("operator", { manual: true });
+    await tick();
+    assert.strictEqual(restarts, 1);
+    release(true);
+    assert.strictEqual(await auto, true);
+    await tick();
+    assert.strictEqual(restarts, 2, "manual ran its own restart after the automatic one");
+    release(true);
+    assert.strictEqual(await manual, true);
+    assert.strictEqual(rec.state().lastTrigger, "manual");
+  }
+  console.log("✓ concurrent 403s share one restart; a manual retry is forced (runs after an in-flight one)");
 
   // 2. One try per episode: first 403 restarts, later 403s only warn (throttled); a success ends
   //    the episode; failed restart -> false; listeners on success.
@@ -46,17 +63,35 @@ const tick = () => new Promise((r) => setImmediate(r));
     assert.strictEqual(await rec.recover("403 a"), true, "first 403 of the episode restarts");
     assert.strictEqual(await rec.recover("403 b"), false, "second 403 does not restart");
     assert.strictEqual(await rec.recover("403 c"), false);
-    t += 60 * 60 * 1000; // even much later, still the same episode
-    assert.strictEqual(await rec.recover("403 d"), false, "no automatic restart at any later time");
+    t += 60 * 60 * 1000; // an hour later, still inside the 6 h re-check window
+    assert.strictEqual(await rec.recover("403 d"), false, "no restart before the re-check time");
     assert.strictEqual(restarts, 1);
-    const stuck = warns.filter((w) => /403 persists after the automatic restart at .*needs a human. Latest refusal: 403/.test(w));
+    const stuck = warns.filter((w) => /episode #1 403 persists after attempt 1 \(trigger=first-403\) at .*needs a human. Latest refusal: 403 .*Next automatic re-check/.test(w));
     assert.strictEqual(stuck.length, 2, "stuck warning throttled: once at b, once an hour later at d");
     assert.ok(WARN_EVERY_MS === 5 * 60 * 1000);
-    rec.noteOk();
-    assert.deepStrictEqual(rec.state(), { tried: false, triedAt: 0, inflight: false });
-    assert.strictEqual(await rec.recover("new episode"), true, "a success ends the episode; next 403 gets one try");
-    assert.strictEqual(await rec.recover("manual", { manual: true }), true, "manual always runs");
+
+    // Manual retry inside the episode counts as its latest attempt: the re-check is measured from it.
+    t += 5 * 60 * 60 * 1000; // 6 h after the first attempt
+    assert.strictEqual(await rec.recover("operator", { manual: true }), true);
+    assert.deepStrictEqual(
+      (({ episode, attemptsInEpisode, lastTrigger }) => ({ episode, attemptsInEpisode, lastTrigger }))(rec.state()),
+      { episode: 1, attemptsInEpisode: 2, lastTrigger: "manual" }
+    );
+    t += 60 * 60 * 1000;
+    assert.strictEqual(await rec.recover("403 e"), false, "auto re-check waits 6 h from the manual attempt");
+    t += 5 * 60 * 60 * 1000;
+    assert.strictEqual(await rec.recover("403 f"), true, "stuck 6 h after the last attempt -> one re-check");
+    assert.strictEqual(rec.state().lastTrigger, "recheck");
+    assert.strictEqual(await rec.recover("403 g"), false, "and only one");
+    assert.ok(warns.some((w) => /episode #1 attempt 3 trigger=recheck: restarting/.test(w)));
     assert.strictEqual(restarts, 3);
+
+    rec.noteOk();
+    assert.deepStrictEqual(rec.state(), { episode: 1, tried: false, triedAt: 0, lastTrigger: "", attemptsInEpisode: 0, inflight: false });
+    assert.strictEqual(await rec.recover("new episode"), true, "a success ends the episode; next 403 gets one try");
+    assert.strictEqual(rec.state().episode, 2);
+    assert.ok(warns.some((w) => /episode #2 attempt 1 trigger=first-403/.test(w)));
+    assert.strictEqual(restarts, 4);
 
     const failing = createSessionRecovery({ restart: async () => { throw new Error("launch failed"); }, log: quiet });
     assert.strictEqual(await failing.recover("x"), false, "a failed restart resolves false, never rejects");
@@ -67,7 +102,7 @@ const tick = () => new Promise((r) => setImmediate(r));
     await listened.recover("y");
     assert.strictEqual(heard, 1);
   }
-  console.log("✓ one restart per 403 episode, then throttled \"needs a human\" warnings; success ends the episode; manual always runs");
+  console.log("✓ one restart per 403 episode; throttled \"needs a human\" warnings; 6 h re-check from the last auto/manual attempt; episode + trigger logged");
 
   // 3. Provider trigger + refusal description; hosts without recover() unaffected.
   const api = require("./src/flystream/flystream-api-streams");

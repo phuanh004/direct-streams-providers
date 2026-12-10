@@ -325,12 +325,14 @@ Seen 2026-12-08: after days of uptime, every in-page API call from the kept `rob
   
   This runs in the background, about 12 s on the Pi. The request that hit the 403 still answers `upstream_forbidden`. Concurrent 403s share the one restart.
 - **Before the restart** it prints a debug snapshot: `[SessionRecovery] snapshot before restart: session age <n> min, kept tabs <n>, cookies [<name>@exp<time>, ...]`. These are cookie **names** and expiry times only, never values.
-- **403 again after that restart:** no further automatic restart, at any time. Instead, at most every 5 min, it prints `[SessionRecovery] 403 persists after the automatic restart at <time>; not restarting automatically, needs a human. Latest refusal: <description>.`
+- **403 again after that restart:** no immediate restart. Instead, at most every 5 min, it prints `[SessionRecovery] episode #<n> 403 persists after attempt <k> (trigger=<t>) at <time>; not restarting now, needs a human. Latest refusal: <description>. Next automatic re-check: first 403 after <time>.`
+- **Stuck too long:** a 403 that comes at least 6 h (`FLYSTREAM_RECHECK_HOURS`) after the episode's last attempt, automatic or manual, gets one more automatic try (`trigger=recheck`). That is a few attempts a day at most, not a cycle, and the daily restart cap still applies. There is no random timing.
+- **Auto and manual share one record.** Every line carries `episode #<n> attempt <k> trigger=first-403|recheck|manual`. A manual retry counts as the episode's latest attempt, so the 6 h re-check is measured from it.
 - **The first successful lookup ends the episode** (`lookups restored`). A later, separate 403 gets its own single try.
 - **After a successful restart,** cached `upstream_forbidden` answers are dropped and the failed title is looked up once more.
 - **Checkpoints stop.** A refusal page that is an interactive checkpoint (CAPTCHA, Turnstile, "verify you are human") never triggers a restart. The log says `needs a human`, and the companion does not solve or retry past it.
 - **Every refusal is logged** with a cookie-free description (content type, HTML `<title>` or JSON `error`, length).
-- **Manual retry (always runs, same code path):** `sudo systemctl kill -s USR2 direct-streams-providers`.
+- **Manual retry (forced: always runs its own restart, after one already in flight, regardless of episode or cap; automatic attempts can be skipped):** `sudo systemctl kill --kill-whom=main -s USR2 direct-streams-providers`. `--kill-whom=main` matters: by default systemd signals every process in the unit, and Chromium exits on `SIGUSR2`, which destroys the session the snapshot is meant to show.
 
 ### Hard caps (`src/host/action-budget.js`)
 
