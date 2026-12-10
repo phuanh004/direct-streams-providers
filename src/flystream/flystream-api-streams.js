@@ -223,6 +223,11 @@ async function parseBrowserResult(cb, r, title) {
 // result carries `late`: a promise of its eventual outcome, so the caller can still cache it.
 // (Measured on the Pi: uncached API answers take 1-6 s, so some calls overrun the budget.)
 async function fetchViaHostBrowser(cb, url, title, timeoutMs) {
+  // Host hard cap on upstream lookups (cache misses only reach here). Refused, never queued.
+  if (typeof cb.allow === "function") {
+    const spend = cb.allow("flystream-api");
+    if (spend && spend.ok === false) return { ok: false, status: 429, reason: "budget: " + spend.reason, budget: true };
+  }
   const budget = timeoutMs || BROWSER_API_TIMEOUT_MS;
   const hardCap = Math.max(budget * 3, BROWSER_HARD_TIMEOUT_MS);
   const work = Promise.resolve()

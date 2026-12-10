@@ -23,6 +23,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { createSessionRecovery } = require("./challenge-browser-session-recovery");
+const { createActionBudget, positiveInt } = require("./action-budget");
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const MAX_TABS = 2;
@@ -323,6 +324,7 @@ async function warmUp(url) {
 // The session a restart rebuilds: the page that passes the site's bot check, and the kept tab
 // later calls run in. Set by startSession(), reused by recovery.
 let sessionUrls = null;
+let sessionStartedAt = 0;
 
 /**
  * Startup sequence, also run by recovery: warm up on `warmUrl`, then open the kept tab on
@@ -331,6 +333,7 @@ let sessionUrls = null;
 async function startSession(urls) {
   if (urls && urls.warmUrl && urls.keepUrl) sessionUrls = { warmUrl: urls.warmUrl, keepUrl: urls.keepUrl };
   if (!sessionUrls) return false;
+  sessionStartedAt = Date.now();
   const warmed = await warmUp(sessionUrls.warmUrl);
   try {
     await execute(sessionUrls.keepUrl, { reuse: true, evaluateJs: "document.title", timeoutMs: 30000 });
@@ -344,12 +347,93 @@ async function startSession(urls) {
 
 // What a manual service restart does, minus the process: close the browser (kept tabs
 // included), relaunch on the same persistent profile, run the startup sequence again.
+// Debug snapshot before a restart: what the refused session looked like. Cookie NAMES only, never
+// values (they are live credentials for the site).
+async function logSessionSnapshot() {
+  try {
+    const ageMin = sessionStartedAt ? Math.round((Date.now() - sessionStartedAt) / 60000) : null;
+    let names = "not read";
+    if (contextPromise && sessionUrls) {
+      const ctx = await contextPromise.catch(() => null);
+      const list = ctx ? await ctx.cookies(sessionUrls.warmUrl).catch(() => null) : null;
+      if (list) names = list.length ? list.map((c) => c.name + (c.expires > 0 ? "@exp" + new Date(c.expires * 1000).toISOString() : "@session")).join(", ") : "none";
+    }
+    console.warn(
+      `[SessionRecovery] snapshot before restart: session age ${ageMin === null ? "unknown" : ageMin + " min"}, ` +
+        `kept tabs ${keptPages.size}, cookies [${names}]`
+    );
+  } catch (err) {
+    console.warn("[SessionRecovery] snapshot failed:", (err && err.message) || err);
+  }
+}
+
 async function restartSession() {
+  await logSessionSnapshot();
   await close();
   return startSession();
 }
 
-const recovery = createSessionRecovery({ restart: restartSession });
+// Hard caps on upstream work (action-budget.js). Defaults are ~4x the busiest real hour and ~10x
+// a normal day measured on the Pi (2026-12-03..10: peak 8 lookups/hour, 7-14/day).
+// Override deliberately through the environment.
+const env = (typeof process !== "undefined" && process.env) || {};
+const STATE_DIR = env.DSP_STATE_DIR || path.join(os.homedir(), ".config", "dsp");
+const RESTARTS_FILE = path.join(STATE_DIR, "session-restarts.json");
+
+function loadRestartStamps() {
+  try {
+    const data = JSON.parse(fs.readFileSync(RESTARTS_FILE, "utf8"));
+    return Array.isArray(data.restarts) ? data.restarts : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+// Persisted so a crash loop (systemd restarting the process) cannot reset the daily cap.
+function saveRestartStamps(stamps) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(RESTARTS_FILE, JSON.stringify({ restarts: stamps }), { mode: 0o600 });
+  } catch (err) {
+    console.warn("[ChallengeBrowser] could not persist restart count:", (err && err.message) || err);
+  }
+}
+
+const restartsPerDay = positiveInt(env.FLYSTREAM_RESTARTS_DAILY, 3);
+const budgets = {
+  "flystream-api": createActionBudget({
+    label: "FlyStream API lookups",
+    perHour: positiveInt(env.FLYSTREAM_BUDGET_HOURLY, 30),
+    perDay: positiveInt(env.FLYSTREAM_BUDGET_DAILY, 150),
+  }),
+  "stremio-playlist": createActionBudget({
+    label: "Stremio playlist fetches",
+    perHour: positiveInt(env.STREMIO_PLAYLIST_BUDGET_HOURLY, 60),
+    perDay: positiveInt(env.STREMIO_PLAYLIST_BUDGET_DAILY, 300),
+  }),
+};
+// Restarts: the backoff spaces them out; this caps them per rolling day.
+const restartBudget = createActionBudget({
+  label: "automatic session restarts",
+  perHour: restartsPerDay,
+  perDay: restartsPerDay,
+  stamps: loadRestartStamps(),
+  onChange: saveRestartStamps,
+});
+
+const recovery = createSessionRecovery({ restart: restartSession, restartBudget });
+
+/**
+ * Spends one unit of the named budget. Returns { ok: true } or { ok: false, reason }; the caller
+ * refuses the request (nothing is queued or retried). Unknown kinds are allowed.
+ */
+function allow(kind) {
+  const b = budgets[kind];
+  if (!b) return { ok: true };
+  const r = b.trySpend(1);
+  if (!r.ok) console.warn(`[Budget] refused: ${r.reason}`);
+  return r;
+}
 
 async function close() {
   await resetKeptPages();
@@ -370,7 +454,13 @@ module.exports = {
   startSession,
   // Session recovery (see challenge-browser-session-recovery.js): providers call recover() on a
   // site-wide refusal and noteSessionOk() on success.
-  recover: (reason) => recovery.recover(reason),
+  recover: (reason, opts) => recovery.recover(reason, opts),
+  allow,
+  budgetState: () => ({
+    api: budgets["flystream-api"].state(),
+    playlist: budgets["stremio-playlist"].state(),
+    restarts: restartBudget.state(),
+  }),
   noteSessionOk: () => recovery.noteOk(),
   recoveryState: () => recovery.state(),
 };

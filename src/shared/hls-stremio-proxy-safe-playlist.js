@@ -118,12 +118,17 @@ function rewritePlaylist(text, upstreamUrl, httpsBase) {
  * @param {object} reqHeaders incoming request headers (lower-case keys)
  * @param {string} httpsBase this server's https base
  * @param {function} fetchImpl (url, init) => Promise<Response>, bounded by the caller
+ * @param {function} [allowFetch] () => { ok, reason }: host budget, spent only for a valid request
  * @returns {Promise<{status: number, body: string}>}
  */
-async function serveMediaPlaylist(query, reqHeaders, httpsBase, fetchImpl) {
+async function serveMediaPlaylist(query, reqHeaders, httpsBase, fetchImpl, allowFetch) {
   const u = typeof query.u === "string" ? query.u : "";
   if (!isAllowedPlaylistUrl(u)) return { status: 400, body: "#EXTM3U\n# invalid playlist url\n" };
   if (!httpsBase) return { status: 503, body: "#EXTM3U\n# https listener not configured\n" };
+  if (typeof allowFetch === "function") {
+    const spend = allowFetch();
+    if (spend && spend.ok === false) return { status: 429, body: "#EXTM3U\n# budget: " + String(spend.reason).replace(/[\r\n]/g, " ") + "\n" };
+  }
   const headers = {};
   for (const k of FORWARDED_HEADERS) {
     const v = reqHeaders && reqHeaders[k];

@@ -354,6 +354,11 @@ ${details || "Direct HLS Stream"}`,
     }
     function fetchViaHostBrowser(cb, url, title, timeoutMs) {
       return __async(this, null, function* () {
+        if (typeof cb.allow === "function") {
+          const spend = cb.allow("flystream-api");
+          if (spend && spend.ok === false)
+            return { ok: false, status: 429, reason: "budget: " + spend.reason, budget: true };
+        }
         const budget = timeoutMs || BROWSER_API_TIMEOUT_MS;
         const hardCap = Math.max(budget * 3, BROWSER_HARD_TIMEOUT_MS);
         const work = Promise.resolve().then(
@@ -892,7 +897,7 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
       const outcome = { streams };
       if (!result.ok) {
-        outcome.error = result.status === 403 ? "upstream_forbidden" : "lookup_failed";
+        outcome.error = result.budget ? "budget_exceeded" : result.status === 403 ? "upstream_forbidden" : "lookup_failed";
       }
       streamCache.set(cacheKey, outcome, ttl);
       if (result.ok)

@@ -311,26 +311,39 @@ curl -s http://<companion-host>.local:7070/providers/flystream.js | grep BUILD_C
 WuPlay keeps its add-ons in the cloud profile (config.wuplay.app); update the add-on URL there when the address changes.
 
 
-## 10. Session Recovery (HTTP 403 from the kept tab)
+## 10. Session Recovery and Upstream Caps
 
 Seen 2026-12-08: after days of uptime, every in-page API call from the kept `robots.txt` tab got HTTP 403, for every title, until the service was restarted (my-assistant-llm#1044). Other FlyStream scrapers (PlayTorrio, hostreamio, Dizzy-v3, Flick) have no handling for this. They call the API over plain HTTP and treat a non-200 as no streams.
 
-What the companion does now:
-- **One recovery, the startup sequence.** A 403 from the kept tab asks the browser host to `recover()`:
-  1. close the browser;
-  2. relaunch it on the same persistent profile;
-  3. warm up on the home page;
-  4. reopen the kept tab.
-  
-  This is exactly what a manual restart does, and nothing else. The request that hit the 403 still answers `upstream_forbidden`; the recovery runs in the background (about 12 s on the Pi).
-- **Bounded.**
-  - Single-flight: many 403s share one recovery.
-  - Backoff: if the 403 persists, the next recovery waits 5, then 10, 20, 40 and 60 min (cap).
-  - The first successful call resets the backoff.
-  - A log line `previous recovery did not restore lookups` marks a refusal that a restart does not fix.
-- **After a recovery,** cached `upstream_forbidden` answers are dropped and the failed title is looked up once more.
-- **Checkpoints stop.** A refusal page that is an interactive checkpoint (CAPTCHA, Turnstile, "verify you are human") never triggers a restart. The log says `needs a human`. The companion does not solve or retry past it.
-- **Every refusal is logged** with a cookie-free description (content type, HTML `<title>` or JSON `error`, length), so the next occurrence shows whether it is an expired session or a new site rule.
-- **Manual trigger** (same code path): `sudo systemctl kill -s USR2 direct-streams-providers`. The journal shows `[SessionRecovery] restarting browser session`, the warm-up, `API tab ready`, then `restart finished`.
+### One try per 403 episode
 
-Code: `src/host/challenge-browser-session-recovery.js`, `src/host/chromium-challenge-browser.js` (`startSession`, `recover`), `src/flystream/flystream-api-streams.js`. Test: `test-flystream-session-recovery-offline.js`.
+- **First 403 with no fix tried yet:** the host does exactly what a manual restart does:
+  1. closes the browser;
+  2. relaunches it on the same persistent profile;
+  3. warms up on the home page;
+  4. reopens the kept tab.
+  
+  This runs in the background, about 12 s on the Pi. The request that hit the 403 still answers `upstream_forbidden`. Concurrent 403s share the one restart.
+- **Before the restart** it prints a debug snapshot: `[SessionRecovery] snapshot before restart: session age <n> min, kept tabs <n>, cookies [<name>@exp<time>, ...]`. These are cookie **names** and expiry times only, never values.
+- **403 again after that restart:** no further automatic restart, at any time. Instead, at most every 5 min, it prints `[SessionRecovery] 403 persists after the automatic restart at <time>; not restarting automatically, needs a human. Latest refusal: <description>.`
+- **The first successful lookup ends the episode** (`lookups restored`). A later, separate 403 gets its own single try.
+- **After a successful restart,** cached `upstream_forbidden` answers are dropped and the failed title is looked up once more.
+- **Checkpoints stop.** A refusal page that is an interactive checkpoint (CAPTCHA, Turnstile, "verify you are human") never triggers a restart. The log says `needs a human`, and the companion does not solve or retry past it.
+- **Every refusal is logged** with a cookie-free description (content type, HTML `<title>` or JSON `error`, length).
+- **Manual retry (always runs, same code path):** `sudo systemctl kill -s USR2 direct-streams-providers`.
+
+### Hard caps (`src/host/action-budget.js`)
+
+These are ported from the assistant repo's `ActionBudget`. They limit how much damage a bug or retry storm can do; they are not stealth. A request over a cap is **refused, never queued or retried**.
+
+The defaults are about 4x the busiest real hour and about 10x a normal day, measured on the Pi from 2026-12-03 to 12-10 (peak 8 lookups per hour, 7 to 14 per day).
+
+| Budget | Default (rolling hour / day) | Env override | When over the cap |
+|---|---|---|---|
+| FlyStream API lookups (cache misses only; cache hits and in-flight duplicates are free) | 30 / 150 | `FLYSTREAM_BUDGET_HOURLY`, `FLYSTREAM_BUDGET_DAILY` | `budget_exceeded`; companion route answers 429 |
+| Stremio playlist fetches (`/hls/flystream/media.m3u8`, valid URLs only) | 60 / 300 | `STREMIO_PLAYLIST_BUDGET_HOURLY`, `STREMIO_PLAYLIST_BUDGET_DAILY` | 429 playlist |
+| Automatic session restarts | 3 per day | `FLYSTREAM_RESTARTS_DAILY` | `needs a human` warning |
+
+The two request budgets live in memory and reset when the process restarts. The restart count is persisted in `~/.config/dsp/session-restarts.json` (mode 0600; directory set by `DSP_STATE_DIR`), so a crash loop cannot reset it. A manual `SIGUSR2` retry always runs and does not count against it.
+
+Code: `src/host/challenge-browser-session-recovery.js`, `src/host/action-budget.js`, `src/host/chromium-challenge-browser.js` (`startSession`, `recover`, `allow`), `src/flystream/flystream-api-streams.js`. Tests: `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`.

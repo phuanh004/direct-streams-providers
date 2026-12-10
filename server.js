@@ -82,7 +82,7 @@ if (enableBrowser) {
     browserHost.startSession({ warmUrl: "https://flystream.net/", keepUrl: BROWSER_ORIGIN_PAGE });
     // Operator trigger for the real recovery path: `systemctl kill -s USR2 direct-streams-providers`.
     process.on("SIGUSR2", () => {
-      browserHost.recover("SIGUSR2 (manual)").then((ok) => console.log("[ChallengeBrowser] manual recovery ->", ok));
+      browserHost.recover("SIGUSR2 (manual)", { manual: true }).then((ok) => console.log("[ChallengeBrowser] manual recovery ->", ok));
     });
     const shutdown = () => browserHost.close().finally(() => process.exit(0));
     process.on("SIGTERM", shutdown);

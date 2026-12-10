@@ -12,7 +12,7 @@ global.fetch = async (url) => {
   throw new Error("network disabled in offline test: " + url);
 };
 
-const { createSessionRecovery, BACKOFF_MS } = require("./src/host/challenge-browser-session-recovery");
+const { createSessionRecovery, WARN_EVERY_MS } = require("./src/host/challenge-browser-session-recovery");
 const quiet = { log() {}, warn() {} };
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -32,37 +32,42 @@ const tick = () => new Promise((r) => setImmediate(r));
   }
   console.log("✓ concurrent 403s share one restart");
 
-  // 2. Backoff 5/10/20/40/60 min (cap), reset by a successful call; restart failure -> false.
+  // 2. One try per episode: first 403 restarts, later 403s only warn (throttled); a success ends
+  //    the episode; failed restart -> false; listeners on success.
   {
     let t = 1000000;
     let restarts = 0;
-    const rec = createSessionRecovery({ restart: async () => { restarts++; return true; }, now: () => t, log: quiet });
-    assert.strictEqual(await rec.recover("a"), true);
-    assert.strictEqual(await rec.recover("b"), false, "skipped inside the first backoff window");
+    const warns = [];
+    const rec = createSessionRecovery({
+      restart: async () => { restarts++; return true; },
+      now: () => t,
+      log: { log() {}, warn: (m) => warns.push(String(m)) },
+    });
+    assert.strictEqual(await rec.recover("403 a"), true, "first 403 of the episode restarts");
+    assert.strictEqual(await rec.recover("403 b"), false, "second 403 does not restart");
+    assert.strictEqual(await rec.recover("403 c"), false);
+    t += 60 * 60 * 1000; // even much later, still the same episode
+    assert.strictEqual(await rec.recover("403 d"), false, "no automatic restart at any later time");
     assert.strictEqual(restarts, 1);
-    const expect = [5, 10, 20, 40, 60, 60].map((m) => m * 60000);
-    assert.deepStrictEqual(BACKOFF_MS.concat(BACKOFF_MS[4]), expect);
-    for (let i = 0; i < 5; i++) {
-      t = rec.state().nextAllowedAt - 1;
-      assert.strictEqual(await rec.recover("early"), false);
-      t += 1;
-      const before = t;
-      assert.strictEqual(await rec.recover("due"), true);
-      assert.strictEqual(rec.state().nextAllowedAt - before, expect[i + 1], `window after attempt ${i + 2}`);
-    }
+    const stuck = warns.filter((w) => /403 persists after the automatic restart at .*needs a human. Latest refusal: 403/.test(w));
+    assert.strictEqual(stuck.length, 2, "stuck warning throttled: once at b, once an hour later at d");
+    assert.ok(WARN_EVERY_MS === 5 * 60 * 1000);
     rec.noteOk();
-    assert.deepStrictEqual(rec.state(), { attempts: 0, nextAllowedAt: 0, inflight: false });
-    assert.strictEqual(await rec.recover("after ok"), true, "a success clears the backoff");
+    assert.deepStrictEqual(rec.state(), { tried: false, triedAt: 0, inflight: false });
+    assert.strictEqual(await rec.recover("new episode"), true, "a success ends the episode; next 403 gets one try");
+    assert.strictEqual(await rec.recover("manual", { manual: true }), true, "manual always runs");
+    assert.strictEqual(restarts, 3);
 
     const failing = createSessionRecovery({ restart: async () => { throw new Error("launch failed"); }, log: quiet });
     assert.strictEqual(await failing.recover("x"), false, "a failed restart resolves false, never rejects");
+    assert.strictEqual(await failing.recover("y"), false, "and is not retried automatically");
     let heard = 0;
     const listened = createSessionRecovery({ restart: async () => true, log: quiet });
     listened.onRecovered(() => heard++);
     await listened.recover("y");
     assert.strictEqual(heard, 1);
   }
-  console.log("✓ backoff 5/10/20/40/60 min, reset on success, failed restart -> false, listeners");
+  console.log("✓ one restart per 403 episode, then throttled \"needs a human\" warnings; success ends the episode; manual always runs");
 
   // 3. Provider trigger + refusal description; hosts without recover() unaffected.
   const api = require("./src/flystream/flystream-api-streams");

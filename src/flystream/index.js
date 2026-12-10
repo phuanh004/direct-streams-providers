@@ -260,7 +260,7 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
     const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
     const outcome = { streams };
     if (!result.ok) {
-      outcome.error = result.status === 403 ? "upstream_forbidden" : "lookup_failed";
+      outcome.error = result.budget ? "budget_exceeded" : result.status === 403 ? "upstream_forbidden" : "lookup_failed";
     }
     streamCache.set(cacheKey, outcome, ttl);
     if (result.ok) console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
