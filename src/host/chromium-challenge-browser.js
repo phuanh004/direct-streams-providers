@@ -22,6 +22,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { createSessionRecovery } = require("./challenge-browser-session-recovery");
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const MAX_TABS = 2;
@@ -319,6 +320,37 @@ async function warmUp(url) {
   }
 }
 
+// The session a restart rebuilds: the page that passes the site's bot check, and the kept tab
+// later calls run in. Set by startSession(), reused by recovery.
+let sessionUrls = null;
+
+/**
+ * Startup sequence, also run by recovery: warm up on `warmUrl`, then open the kept tab on
+ * `keepUrl`. Resolves true when both succeeded. Never rejects.
+ */
+async function startSession(urls) {
+  if (urls && urls.warmUrl && urls.keepUrl) sessionUrls = { warmUrl: urls.warmUrl, keepUrl: urls.keepUrl };
+  if (!sessionUrls) return false;
+  const warmed = await warmUp(sessionUrls.warmUrl);
+  try {
+    await execute(sessionUrls.keepUrl, { reuse: true, evaluateJs: "document.title", timeoutMs: 30000 });
+    console.log("[ChallengeBrowser] API tab ready");
+    return warmed;
+  } catch (err) {
+    console.warn("[ChallengeBrowser] API tab warm-up failed:", (err && err.message) || err);
+    return false;
+  }
+}
+
+// What a manual service restart does, minus the process: close the browser (kept tabs
+// included), relaunch on the same persistent profile, run the startup sequence again.
+async function restartSession() {
+  await close();
+  return startSession();
+}
+
+const recovery = createSessionRecovery({ restart: restartSession });
+
 async function close() {
   await resetKeptPages();
   if (!contextPromise) return;
@@ -327,4 +359,18 @@ async function close() {
   if (ctx) await ctx.close().catch(() => {});
 }
 
-module.exports = { execute, warmUp, resetKeptPages, close, getCookies, getUserAgent, resolveDisplay };
+module.exports = {
+  execute,
+  warmUp,
+  resetKeptPages,
+  close,
+  getCookies,
+  getUserAgent,
+  resolveDisplay,
+  startSession,
+  // Session recovery (see challenge-browser-session-recovery.js): providers call recover() on a
+  // site-wide refusal and noteSessionOk() on success.
+  recover: (reason) => recovery.recover(reason),
+  noteSessionOk: () => recovery.noteOk(),
+  recoveryState: () => recovery.state(),
+};

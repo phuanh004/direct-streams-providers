@@ -177,6 +177,11 @@ class TtlCache {
     this.map.delete(key);
   }
 
+  // Drops every entry whose value matches `pred`. O(n).
+  deleteWhere(pred) {
+    for (const [key, entry] of this.map) if (pred(entry.value)) this.map.delete(key);
+  }
+
   get size() {
     return this.map.size;
   }

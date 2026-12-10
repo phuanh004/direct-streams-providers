@@ -229,6 +229,19 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       episode: e,
     }, opts);
     if (!result.ok) console.warn(`[FlyStream] API call failed (${result.reason}) for ${cacheKey}`);
+    // Session recovery (host restarted the browser after a 403): the "forbidden" answers cached
+    // meanwhile are stale, so drop them all and look this title up once more (late fill).
+    if (result.recovery && !(opts && opts.afterRecovery)) {
+      result.recovery
+        .then((recovered) => {
+          if (!recovered) return null;
+          streamCache.deleteWhere((v) => v && v.error === "upstream_forbidden");
+          return resolveStreams(tmdbId, normType, s, e, cacheKey, Object.assign({}, opts, { afterRecovery: true })).then((o) =>
+            console.log(`[FlyStream] retry after session recovery: ${o.error || o.streams.length + " stream(s)"} for ${cacheKey}`)
+          );
+        })
+        .catch(() => {});
+    }
     // Late fill: a browser call that overran the budget still lands in the cache when it finishes,
     // so the client's retry is a hit instead of a second full lookup.
     if (result.late) {

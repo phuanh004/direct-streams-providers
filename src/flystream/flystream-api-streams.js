@@ -163,7 +163,7 @@ function inPageFetchJs(path, hardTimeoutMs) {
     " try { const r = await fetch(" +
     JSON.stringify(path) +
     ", { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal: ac ? ac.signal : undefined });" +
-    " return JSON.stringify({ status: r.status, body: await r.text() }); }" +
+    " return JSON.stringify({ status: r.status, ct: r.headers.get('content-type') || '', body: await r.text() }); }" +
     " finally { if (t) clearTimeout(t); } })()"
   );
 }
@@ -172,9 +172,35 @@ function inPageFetchJs(path, hardTimeoutMs) {
 // Same { ok, streams | reason } contract as the fetch path. Forwards session cookies and
 // User-Agent to the stream objects for ExoPlayer playback.
 // Turns a host execute() result into the { ok, streams | reason } contract.
+// Short, cookie-free description of a refusal body, so the log says what the site answered
+// (session expiry vs a new rule) instead of only the status: content type, the HTML <title> or
+// the JSON error/message, and the length. Single line, at most ~120 chars.
+function describeRefusal(res) {
+  const body = typeof res.body === "string" ? res.body : "";
+  const ct = String(res.ct || "").split(";")[0].trim() || "unknown type";
+  let what = "";
+  try {
+    const j = JSON.parse(body);
+    what = j && typeof j === "object" ? String(j.error || j.message || j.detail || "").slice(0, 60) : "";
+    if (what) what = "error=" + what;
+  } catch (_) {
+    const m = /<title[^>]*>([^<]{0,200})<\/title>/i.exec(body);
+    if (m) what = "title=" + m[1].trim().slice(0, 60);
+  }
+  return (ct + (what ? " " + what : "") + " len=" + body.length).replace(/[\r\n\t]+/g, " ");
+}
+
 async function parseBrowserResult(cb, r, title) {
   const res = JSON.parse(String((r && r.result) || ""));
-  if (res.status !== 200) return { ok: false, status: res.status, reason: `browser HTTP ${res.status}` };
+  if (res.status !== 200) {
+    const reason = `browser HTTP ${res.status} (${describeRefusal(res)})`;
+    // A 403 from the kept tab has so far meant the whole session is refused (every title), and
+    // only a browser restart cleared it: ask the host to rebuild the session in the background.
+    // Hosts without recover() (Nuvio, QuickJS, SkyStream) are unaffected.
+    const recovery = res.status === 403 && typeof cb.recover === "function" ? cb.recover("API " + reason) : null;
+    return recovery ? { ok: false, status: res.status, reason, recovery } : { ok: false, status: res.status, reason };
+  }
+  if (typeof cb.noteSessionOk === "function") cb.noteSessionOk();
   const cookie = (r && r.cookies) || (typeof cb.getCookies === "function" ? await cb.getCookies() : "");
   const userAgent = (r && r.userAgent) || (typeof cb.getUserAgent === "function" ? await cb.getUserAgent() : BROWSER_UA);
   return { ok: true, streams: mapApiStreams(JSON.parse(res.body), title, { cookie, userAgent }), via: "browser" };
@@ -323,6 +349,7 @@ async function fetchApiStreams(query, opts) {
 module.exports = {
   API_BASE,
   BROWSER_ORIGIN_PAGE,
+  describeRefusal,
   PLAYBACK_HEADERS,
   randomViewerId,
   buildApiParams,

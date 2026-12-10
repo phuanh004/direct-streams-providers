@@ -8,7 +8,7 @@
         "companion": "node scripts/flystream-companion.js",
         "generate:assets": "python3 scripts/generate-assets.py",
         "test": "npm run test:offline && node test-7movies.js && node test-movy.js && node test-stremio.js",
-        "test:offline": "node test-offline-units.js && node test-router-offline.js && node test-id-resolver-offline.js && node test-flystream.js && node test-challenge-browser-offline.js && node test-movy-offline.js && node test-quickjs-sandbox-offline.js && node test-stremio-hls-offline.js"
+        "test:offline": "node test-offline-units.js && node test-router-offline.js && node test-id-resolver-offline.js && node test-flystream.js && node test-challenge-browser-offline.js && node test-movy-offline.js && node test-quickjs-sandbox-offline.js && node test-stremio-hls-offline.js && node test-flystream-session-recovery-offline.js"
     },
     "devDependencies": {
         "esbuild": "^0.20.0"
