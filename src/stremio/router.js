@@ -100,9 +100,6 @@ const PROVIDERS = [
   // splitVariants: one row per HLS quality + Auto (variant URLs resolved against baseUrl below)
   { tag: "FlyStream", getStreams: async (id, type, season, episode) => {
     const result = await getFlyStreamResult(id, type, season, episode, { splitVariants: true });
-    if (result.error === "upstream_forbidden" && type === "movie" && /^\d+$/.test(id)) {
-      return [{ name: "FlyStream · Open website", externalUrl: `https://flystream.net/movie/${id}` }];
-    }
     return result.streams;
   } },
 ];
@@ -184,7 +181,6 @@ function mapSubtitles(rawSubs, baseUrl) {
  * instead of O(S x T) mapping work and allocations.
  */
 function toStremioStream(s, providerTag, baseUrl, subMemo) {
-  if (s.externalUrl) return { name: s.name, externalUrl: s.externalUrl };
   let subtitles = [];
   if (Array.isArray(s.subtitles)) {
     subtitles = subMemo ? subMemo.get(s.subtitles) : undefined;

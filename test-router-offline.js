@@ -113,9 +113,8 @@ async function run() {
   assert.strictEqual(denied.status, 502);
   assert.strictEqual(JSON.parse(denied.body).error, "upstream_forbidden");
   const movie = await handleStreams("movie", "tmdb:823464", "http://h");
-  assert.deepStrictEqual(movie.streams.find(s => s.externalUrl), {
-    name: "FlyStream · Open website", externalUrl: "https://flystream.net/movie/823464",
-  });
+  assert.strictEqual(movie.streams.length, 5, "other providers remain available on denial");
+  assert(!movie.streams.some(s => s.externalUrl), "do not advertise the broken WuPlay action");
   flyMode = "empty";
   const empty = await route("/companion/flystream", { tmdbId: "823464" }, "http://h", lan);
   assert.strictEqual(empty.status, 200);
