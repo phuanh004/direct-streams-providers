@@ -80,6 +80,7 @@ const COMPANION_PATHS = new Set([
   "/api/flystream/streams",
   "/companion/flystream/cookies",
   AUTO_PATH,
+  "/companion/health",
   STREMIO_MEDIA_PATH,
 ]);
 
@@ -502,6 +503,25 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
       status: 200,
       headers: COMPANION_HEADERS,
       body: JSON.stringify({ ok: !!cookies, cookies: cookies, userAgent: userAgent }),
+    };
+  }
+
+  // Route 6b: LAN-only companion health & observability snapshot (cookie names + expiry only,
+  // never values; includes budget and SessionRecovery state).
+  if (cleanPath === "/companion/health") {
+    const cb = typeof challengeBrowser !== "undefined" ? challengeBrowser : null;
+    const browser = cb && typeof cb.getHealthSnapshot === "function" ? await cb.getHealthSnapshot() : null;
+    const uptimeSec = typeof process !== "undefined" && typeof process.uptime === "function" ? Math.floor(process.uptime()) : null;
+    return {
+      status: 200,
+      headers: COMPANION_HEADERS,
+      body: JSON.stringify({
+        ok: true,
+        version: MANIFEST.version,
+        uptimeSec,
+        httpsEnabled: Boolean(STREMIO_HLS_HTTPS_PORT),
+        browser,
+      }),
     };
   }
 

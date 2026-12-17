@@ -445,6 +445,44 @@ async function close() {
   if (ctx) await ctx.close().catch(() => {});
 }
 
+// Cookie-free health snapshot for GET /companion/health (LAN-only). Cookie names and ISO
+// expiry timestamps only — NEVER cookie values. Bounded by a short timeout so health checks
+// never stall when Chromium is busy or restarting.
+async function getHealthSnapshot(timeoutMs = 2000) {
+  const ageMin = sessionStartedAt ? Math.round((Date.now() - sessionStartedAt) / 60000) : null;
+  let cookies = null;
+  if (contextPromise && sessionUrls) {
+    try {
+      const list = await Promise.race([
+        contextPromise.then((ctx) => (ctx ? ctx.cookies(sessionUrls.warmUrl) : null)),
+        new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+      if (Array.isArray(list)) {
+        const nowSec = Date.now() / 1000;
+        cookies = list.map((c) => ({
+          name: c.name,
+          expiresAt: c.expires > 0 ? new Date(c.expires * 1000).toISOString() : "session",
+          expired: c.expires > 0 ? c.expires <= nowSec : false,
+        }));
+      }
+    } catch (_) {
+      cookies = null;
+    }
+  }
+  return {
+    ready: Boolean(contextPromise),
+    sessionAgeMin: ageMin,
+    keptTabs: keptPages.size,
+    cookies,
+    budgets: {
+      api: budgets["flystream-api"].state(),
+      playlist: budgets["stremio-playlist"].state(),
+      restarts: restartBudget.state(),
+    },
+    recovery: recovery.state(),
+  };
+}
+
 module.exports = {
   execute,
   warmUp,
@@ -452,6 +490,7 @@ module.exports = {
   close,
   getCookies,
   getUserAgent,
+  getHealthSnapshot,
   resolveDisplay,
   startSession,
   // Session recovery (see challenge-browser-session-recovery.js): providers call recover() on a

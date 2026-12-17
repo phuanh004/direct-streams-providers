@@ -22,6 +22,7 @@ const {
   normalizeMediaType,
   safeSleep,
   qualityRank,
+  allSettled,
 } = require("../shared/provider-utils");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
 
@@ -341,9 +342,9 @@ async function fetch7MoviesDownloadsFallback(cleanId, normType, season, episode)
   const streams = [];
   let uncertain = false;
 
-  for (let i = 0; i < picks.length; i++) {
-    const q = picks[i].quality;
-    const row = picks[i].row;
+  const resolveOnePick = async (pick) => {
+    const q = pick.quality;
+    const row = pick.row;
     let fileRes;
     try {
       fileRes = await fetchWithTimeout(
@@ -353,23 +354,21 @@ async function fetch7MoviesDownloadsFallback(cleanId, normType, season, episode)
         "7Movies download file"
       );
     } catch (_) {
-      uncertain = true;
-      continue;
+      return { uncertain: true };
     }
     if (fileRes.status === 429) {
-      uncertain = true;
-      break;
+      return { uncertain: true, rateLimited: true };
     }
-    if (!fileRes.ok) continue;
+    if (!fileRes.ok) return {};
 
     let fileJson;
     try {
       fileJson = await fileRes.json();
     } catch (_) {
-      continue;
+      return {};
     }
     const resolvedUrl = fileJson && typeof fileJson.url === "string" ? fileJson.url.trim() : "";
-    if (!/^https?:\/\//i.test(resolvedUrl)) continue;
+    if (!/^https?:\/\//i.test(resolvedUrl)) return {};
 
     const ext = fileContainerLabel(row.file);
     const streamObj = {
@@ -387,7 +386,26 @@ async function fetch7MoviesDownloadsFallback(cleanId, normType, season, episode)
       subtitles: [],
     };
     if (row.size) streamObj.size = row.size;
-    streams.push(streamObj);
+    return { stream: streamObj };
+  };
+
+  // On async runtimes (Node / Workers), resolve the <=3 picked download tokens concurrently so
+  // worst-case latency is 1x DOWNLOAD_TIMEOUT_MS instead of 3x (which pushed past the 9 s router
+  // deadline). On sync QuickJS (no setTimeout), keep sequential so a 429 stops immediately.
+  if (typeof setTimeout === "function") {
+    const settled = await allSettled(picks.map(resolveOnePick));
+    for (let i = 0; i < settled.length; i++) {
+      const r = settled[i].status === "fulfilled" && settled[i].value ? settled[i].value : { uncertain: true };
+      if (r.uncertain) uncertain = true;
+      if (r.stream) streams.push(r.stream);
+    }
+  } else {
+    for (let i = 0; i < picks.length; i++) {
+      const r = await resolveOnePick(picks[i]);
+      if (r.uncertain) uncertain = true;
+      if (r.rateLimited) break;
+      if (r.stream) streams.push(r.stream);
+    }
   }
 
   return { streams: streams, uncertain: uncertain };
@@ -444,6 +462,9 @@ async function getStreams(tmdbId, mediaType, season, episode) {
         sortByQuality(fb.streams);
         streamCache.set(cacheKey, fb.streams, CACHE_TTL_MS);
         return fb.streams;
+      }
+      if (fb.uncertain) {
+        console.warn("[7Movies] downloads fallback returned 0 streams (uncertain) for " + cacheKey);
       }
       streamCache.set(cacheKey, [], fb.uncertain ? UNCERTAIN_EMPTY_TTL_MS : EMPTY_TTL_MS);
       return [];

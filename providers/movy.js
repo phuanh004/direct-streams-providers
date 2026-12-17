@@ -841,6 +841,7 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
         try {
           yield getSeed(cleanId, Math.min(requestTimeoutMs, left()));
         } catch (e) {
+          console.warn("[Movy] seed failed for " + cacheKey + ": " + (e && e.message || e));
           streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
           return [];
         }
@@ -851,6 +852,7 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
         try {
           yield getSeed(cleanId, Math.min(requestTimeoutMs, left()));
         } catch (e) {
+          console.warn("[Movy] seed failed for " + cacheKey + ": " + (e && e.message || e));
           streamCache.set(cacheKey, [], UNCERTAIN_EMPTY_TTL_MS);
           return [];
         }
@@ -907,6 +909,9 @@ function getStreams(tmdbId, mediaType, season, episode, opts) {
         );
       }
       if (!streams.length) {
+        if (sawTimeout || rateLimited) {
+          console.warn("[Movy] 0 streams for " + cacheKey + " (rateLimited=" + rateLimited + ", sawTimeout=" + sawTimeout + ")");
+        }
         streamCache.set(cacheKey, [], sawTimeout || rateLimited ? UNCERTAIN_EMPTY_TTL_MS : EMPTY_TTL_MS);
         return [];
       }
