@@ -338,6 +338,35 @@ function makeStream(bucket, qualityLabel, qualityNorm, streamUrl, opts = {}) {
     assert.strictEqual(noHttpsRes.status, 503, "stremio=1 without HTTPS port returns 503");
 
     console.log("✓ router: HTTP /stream, /companion, /stremio HTTPS rewrite, LAN-only gate, 503 without HTTPS");
+
+    // 10. Slow playlist body download aborts cleanly at timeoutMs and sets info.hadTimeout.
+    const slowBodyFetch = async (u, init) => {
+      return {
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise((resolve, reject) => {
+            const t = setTimeout(() => resolve(timeline), 400);
+            if (init && init.signal) {
+              init.signal.addEventListener("abort", () => {
+                clearTimeout(t);
+                reject(new Error("aborted"));
+              });
+            }
+          }),
+      };
+    };
+    global.fetch = slowBodyFetch;
+    const info = {};
+    const tSlow = Date.now();
+    const timedOutRows = await expandHlsVariants([s1, s2], 80, info);
+    const dtSlow = Date.now() - tSlow;
+    assert.strictEqual(timedOutRows.length, 2, "timed-out bodies fall back to original rows");
+    assert.strictEqual(info.hadTimeout, true, "hadTimeout flagged for late-fill");
+    assert.strictEqual(info.synthesizedAuto, false);
+    assert(dtSlow < 250, `body read must abort near 80ms, took ${dtSlow}ms`);
+    console.log(`✓ expandHlsVariants: slow playlist body aborted cleanly in ${dtSlow}ms (hadTimeout=true)`);
+
     console.log("\n🎉 FlyStream Auto-row offline tests passed\n");
   } finally {
     global.fetch = origFetch;

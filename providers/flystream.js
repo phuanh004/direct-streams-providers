@@ -696,7 +696,7 @@ var require_hls_variant_playlist = __commonJS({
 // src/flystream/flystream-hls-variant-expansion.js
 var require_flystream_hls_variant_expansion = __commonJS({
   "src/flystream/flystream-hls-variant-expansion.js"(exports2, module2) {
-    var { fetchWithTimeout } = require_provider_utils();
+    var { withTimeout: withTimeout2 } = require_provider_utils();
     var { parseMasterPlaylist } = require_hls_master_playlist_parser();
     var {
       FLYSTREAM_VARIANT_RE,
@@ -763,26 +763,40 @@ var require_flystream_hls_variant_expansion = __commonJS({
       const rest = (lines[1] || "").split(" \xB7 ").slice(1).filter((part) => !stream.size || part !== stream.size);
       return [head, [label].concat(rest).filter(Boolean).join(" \xB7 ")].join("\n");
     }
+    function fetchTextWithTimeout(url, headers, timeoutMs) {
+      return __async(this, null, function* () {
+        const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
+        const controller = hasAbort ? new AbortController() : null;
+        const init = controller ? { headers: headers || {}, signal: controller.signal } : { headers: headers || {} };
+        const work = fetch(url, init).then((res) => res && res.ok ? res.text() : null);
+        try {
+          return yield withTimeout2(work, timeoutMs, "FlyStream master");
+        } catch (err) {
+          if (controller)
+            controller.abort();
+          throw err;
+        }
+      });
+    }
     function expandStream(stream, timeoutMs) {
       return __async(this, null, function* () {
         if (!/\.m3u8(?:[?#]|$)/i.test(stream.url))
-          return { rows: [stream], single: null };
+          return { rows: [stream], single: null, timedOut: false };
         try {
-          const res = yield fetchWithTimeout(stream.url, { headers: stream.headers || {} }, timeoutMs, "FlyStream master");
-          if (!res || !res.ok)
-            return { rows: [stream], single: null };
-          const text = yield res.text();
+          const text = yield fetchTextWithTimeout(stream.url, stream.headers || {}, timeoutMs);
+          if (text == null)
+            return { rows: [stream], single: null, timedOut: false };
           if (SEPARATE_AUDIO_RE.test(text))
-            return { rows: [stream], single: null };
+            return { rows: [stream], single: null, timedOut: false };
           const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
           if (variants.length < 2) {
             const timelineHash = hashMediaTimeline(text);
             const single = timelineHash && FLYSTREAM_INDEX_RE.test(stream.url) && Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality) ? { stream, timelineHash, quality: stream.quality } : null;
-            return { rows: [stream], single };
+            return { rows: [stream], single, timedOut: false };
           }
           const urls = variants.map(variantRowUrl);
           if (urls.some((u) => !u))
-            return { rows: [stream], single: null };
+            return { rows: [stream], single: null, timedOut: false };
           const prefix = namePrefix(stream.name);
           const rows = [];
           let top = null;
@@ -803,7 +817,7 @@ var require_flystream_hls_variant_expansion = __commonJS({
             );
           }
           if (rows.length < 2)
-            return { rows: [stream], single: null };
+            return { rows: [stream], single: null, timedOut: false };
           const best = rows.reduce((a, b) => rank(b.quality) > rank(a.quality) ? b : a).quality;
           rows.push(
             Object.assign({}, stream, {
@@ -812,16 +826,17 @@ var require_flystream_hls_variant_expansion = __commonJS({
               quality: "Auto"
             })
           );
-          return { rows, single: null };
-        } catch (_) {
-          return { rows: [stream], single: null };
+          return { rows, single: null, timedOut: false };
+        } catch (err) {
+          const timedOut = Boolean(err && /FlyStream master \d+ms/.test(String(err.message || err)));
+          return { rows: [stream], single: null, timedOut };
         }
       });
     }
     function rank(q) {
       return q === "4K" ? 2160 : parseInt(q, 10) || 0;
     }
-    function expandHlsVariants2(streams, timeoutMs) {
+    function expandHlsVariants2(streams, timeoutMs, info) {
       return __async(this, null, function* () {
         const parts = yield Promise.all(streams.map((s) => expandStream(s, timeoutMs)));
         const out = [];
@@ -833,8 +848,11 @@ var require_flystream_hls_variant_expansion = __commonJS({
           seen.add(key);
           out.push(s);
         };
+        let hadTimeout = false;
         const singleGroups = /* @__PURE__ */ new Map();
         for (const part of parts) {
+          if (part.timedOut)
+            hadTimeout = true;
           for (const s of part.rows)
             pushUnique(s);
           if (part.single) {
@@ -846,6 +864,7 @@ var require_flystream_hls_variant_expansion = __commonJS({
             group.push(part.single);
           }
         }
+        let synthesizedAuto = false;
         for (const group of singleGroups.values()) {
           const byQuality = /* @__PURE__ */ new Map();
           for (const item of group) {
@@ -868,6 +887,11 @@ var require_flystream_hls_variant_expansion = __commonJS({
           });
           delete autoRow.size;
           pushUnique(autoRow);
+          synthesizedAuto = true;
+        }
+        if (info && typeof info === "object") {
+          info.hadTimeout = hadTimeout;
+          info.synthesizedAuto = synthesizedAuto;
         }
         return out;
       });
@@ -891,7 +915,8 @@ var { fetchTitleMetadata } = require_tmdb_title_metadata();
 var { expandHlsVariants } = require_flystream_hls_variant_expansion();
 var LOOKUP_BUDGET_MS = 8e3;
 var MIN_SPLIT_MS = 600;
-var MAX_SPLIT_MS = 2500;
+var MAX_SPLIT_MS = 4500;
+var LATE_SPLIT_MS = 12e3;
 var MAX_CACHE_SIZE = 100;
 var CACHE_TTL_MS = 10 * 60 * 1e3;
 var EMPTY_TTL_MS = 5 * 60 * 1e3;
@@ -1013,7 +1038,7 @@ function getStreamResult(tmdbId, mediaType = "movie", season = 1, episode = 1, o
     return work;
   });
 }
-function splitVariants(result, startedAt, opts) {
+function splitVariants(result, startedAt, opts, info) {
   return __async(this, null, function* () {
     if (!result.ok)
       return [];
@@ -1022,7 +1047,7 @@ function splitVariants(result, startedAt, opts) {
     const left = startedAt ? LOOKUP_BUDGET_MS - (Date.now() - startedAt) : MAX_SPLIT_MS;
     if (left < MIN_SPLIT_MS)
       return result.streams;
-    return expandHlsVariants(result.streams, Math.min(MAX_SPLIT_MS, left));
+    return expandHlsVariants(result.streams, Math.min(MAX_SPLIT_MS, left), info);
   });
 }
 function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
@@ -1062,7 +1087,8 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
         }).catch(() => {
         });
       }
-      const streams = sortByQuality(yield splitVariants(result, startedAt, opts));
+      const splitInfo = {};
+      const streams = sortByQuality(yield splitVariants(result, startedAt, opts, splitInfo));
       const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
       const outcome = { streams };
       if (!result.ok) {
@@ -1071,6 +1097,15 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       streamCache.set(cacheKey, outcome, ttl);
       if (result.ok)
         console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
+      if (opts && opts.splitVariants && result.ok && result.via !== "companion" && result.streams.length >= 2 && splitInfo.hadTimeout && !splitInfo.synthesizedAuto) {
+        expandHlsVariants(result.streams, LATE_SPLIT_MS).then((bgStreams) => {
+          if (bgStreams && bgStreams.length > streams.length) {
+            streamCache.set(cacheKey, { streams: sortByQuality(bgStreams) }, CACHE_TTL_MS);
+            console.log(`[FlyStream] late Auto synthesis cached: ${bgStreams.length} stream(s) for ${cacheKey}`);
+          }
+        }).catch(() => {
+        });
+      }
       return outcome;
     } catch (err) {
       console.error("[FlyStream] getStreams error:", err.message || err);

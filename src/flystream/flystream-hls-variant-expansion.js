@@ -13,7 +13,7 @@
  * Time O(m) per master of m bytes (one regex pass), space O(v) for v variants.
  */
 
-const { fetchWithTimeout } = require("../shared/provider-utils");
+const { withTimeout } = require("../shared/provider-utils");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
 const {
   FLYSTREAM_VARIANT_RE,
@@ -101,13 +101,27 @@ function autoTitleFor(stream, label) {
   return [head, [label].concat(rest).filter(Boolean).join(" · ")].join("\n");
 }
 
-async function expandStream(stream, timeoutMs) {
-  if (!/\.m3u8(?:[?#]|$)/i.test(stream.url)) return { rows: [stream], single: null };
+// Fetches a playlist body with one shared timeout covering BOTH headers and res.text().
+// QuickJS/Hermes safe: degrades to withTimeout when AbortController is unavailable.
+async function fetchTextWithTimeout(url, headers, timeoutMs) {
+  const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
+  const controller = hasAbort ? new AbortController() : null;
+  const init = controller ? { headers: headers || {}, signal: controller.signal } : { headers: headers || {} };
+  const work = fetch(url, init).then((res) => (res && res.ok ? res.text() : null));
   try {
-    const res = await fetchWithTimeout(stream.url, { headers: stream.headers || {} }, timeoutMs, "FlyStream master");
-    if (!res || !res.ok) return { rows: [stream], single: null };
-    const text = await res.text();
-    if (SEPARATE_AUDIO_RE.test(text)) return { rows: [stream], single: null };
+    return await withTimeout(work, timeoutMs, "FlyStream master");
+  } catch (err) {
+    if (controller) controller.abort();
+    throw err;
+  }
+}
+
+async function expandStream(stream, timeoutMs) {
+  if (!/\.m3u8(?:[?#]|$)/i.test(stream.url)) return { rows: [stream], single: null, timedOut: false };
+  try {
+    const text = await fetchTextWithTimeout(stream.url, stream.headers || {}, timeoutMs);
+    if (text == null) return { rows: [stream], single: null, timedOut: false };
+    if (SEPARATE_AUDIO_RE.test(text)) return { rows: [stream], single: null, timedOut: false };
     const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
     if (variants.length < 2) {
       const timelineHash = hashMediaTimeline(text);
@@ -117,10 +131,10 @@ async function expandStream(stream, timeoutMs) {
         Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality)
           ? { stream, timelineHash, quality: stream.quality }
           : null;
-      return { rows: [stream], single };
+      return { rows: [stream], single, timedOut: false };
     }
     const urls = variants.map(variantRowUrl);
-    if (urls.some((u) => !u)) return { rows: [stream], single: null };
+    if (urls.some((u) => !u)) return { rows: [stream], single: null, timedOut: false };
 
     const prefix = namePrefix(stream.name);
     const rows = [];
@@ -139,7 +153,7 @@ async function expandStream(stream, timeoutMs) {
         })
       );
     }
-    if (rows.length < 2) return { rows: [stream], single: null };
+    if (rows.length < 2) return { rows: [stream], single: null, timedOut: false };
     const best = rows.reduce((a, b) => (rank(b.quality) > rank(a.quality) ? b : a)).quality;
     rows.push(
       Object.assign({}, stream, {
@@ -148,9 +162,10 @@ async function expandStream(stream, timeoutMs) {
         quality: "Auto",
       })
     );
-    return { rows, single: null };
-  } catch (_) {
-    return { rows: [stream], single: null };
+    return { rows, single: null, timedOut: false };
+  } catch (err) {
+    const timedOut = Boolean(err && /FlyStream master \d+ms/.test(String(err.message || err)));
+    return { rows: [stream], single: null, timedOut };
   }
 }
 
@@ -161,11 +176,12 @@ function rank(q) {
 /**
  * @param {Array} streams mapped FlyStream streams (each with url, name, title, headers)
  * @param {number} timeoutMs per-master bound; all masters are fetched in parallel
+ * @param {object} [info] optional out-object populated with { hadTimeout, synthesizedAuto }
  * @returns {Promise<Array>} variant rows + Auto row per splittable master, synthesized Auto row
  *   for aligned single-quality sources (2+ distinct qualities sharing one #EXTINF timeline),
  *   others unchanged; duplicate URLs dropped.
  */
-async function expandHlsVariants(streams, timeoutMs) {
+async function expandHlsVariants(streams, timeoutMs, info) {
   const parts = await Promise.all(streams.map((s) => expandStream(s, timeoutMs)));
   const out = [];
   const seen = new Set();
@@ -176,8 +192,10 @@ async function expandHlsVariants(streams, timeoutMs) {
     out.push(s);
   };
 
+  let hadTimeout = false;
   const singleGroups = new Map();
   for (const part of parts) {
+    if (part.timedOut) hadTimeout = true;
     for (const s of part.rows) pushUnique(s);
     if (part.single) {
       let group = singleGroups.get(part.single.timelineHash);
@@ -189,6 +207,7 @@ async function expandHlsVariants(streams, timeoutMs) {
     }
   }
 
+  let synthesizedAuto = false;
   for (const group of singleGroups.values()) {
     const byQuality = new Map();
     for (const item of group) {
@@ -210,8 +229,13 @@ async function expandHlsVariants(streams, timeoutMs) {
     });
     delete autoRow.size;
     pushUnique(autoRow);
+    synthesizedAuto = true;
   }
 
+  if (info && typeof info === "object") {
+    info.hadTimeout = hadTimeout;
+    info.synthesizedAuto = synthesizedAuto;
+  }
   return out;
 }
 
