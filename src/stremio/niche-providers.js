@@ -1,19 +1,18 @@
 /**
- * Niche-tier provider adapters for SweetFox, Racz, and NetPlayz (#1045 / #12).
+ * Niche-tier provider adapters for SweetFox and NetPlayz (#12).
  *
  * Kept under src/stremio/ (not src/<name>/index.js) so build.js does not emit unregistered
  * Nuvio plugin bundles until direct stream resolvers are finalized and approved.
  *
- * Captured JS-bundle & watch-page architecture (2026-12-18 headed netlog):
+ * Captured JS-bundle & watch-page architecture (2026-12-18):
  *   - sweetfox.st : TMDB-keyed SPA (#watch/{type}/{tmdbId}?s=&e=, /data/uhd.json, /tmdb/...).
  *                   kino.js delegates playback to third-party embed iframes (player.vidqueen.st ->
  *                   q.vidgold.vip + Turnstile, player.cinezo.live, vidora.ac, vidlink.pro, etc.).
- *   - racz.to     : Next.js app keyed directly by TMDB ID (/movie/{tmdbId}?play=1). Its watch
- *                   player calls api.wecollege.net/seed + /{server}/sources + subtitles.vidy.st —
- *                   the exact same backend as Movy (so duplicating it is avoided; only anime.vidy.st
- *                   is distinct).
  *   - netplayz.icu: Next.js app; Cloudflare-blocked on headless browsers, loads HTTP 200 on
  *                   residential headed Chromium.
+ *   - racz.to     : DROPPED — Next.js chunks + live checks confirmed it calls the exact same 18
+ *                   api.wecollege.net servers and subtitles.vidy.st stack as Movy (duplicating it
+ *                   would double rate-limit risk for identical stream URLs).
  *
  * Each adapter formats resolved streams with `[Niche] <Source> - <quality>` naming and ExoPlayer
  * behaviorHints.proxyHeaders.request, and safely returns [] when no direct stream resolver is
@@ -60,33 +59,7 @@ function parseSweetFoxUhdIndex(json) {
   return { movies: toSet(json.movies), tv: toSet(json.tv) };
 }
 
-/**
- * Parses Racz Next.js pageProps payload (/_next/data/<buildId>/en/movie/{tmdbId}.json).
- * Extracts title metadata and any direct/embed sources if present.
- */
-function parseRaczNextData(json, origin = "https://www.racz.to") {
-  const props = json && json.pageProps ? json.pageProps : json;
-  if (!props || typeof props !== "object") return { title: "", streams: [] };
-  const media = props.movie || props.tv || props.media || props.data || {};
-  const title = String(media.title || media.name || "");
-  const rawList = Array.isArray(props.streams)
-    ? props.streams
-    : Array.isArray(media.streams)
-      ? media.streams
-      : [];
-  const streams = [];
-  for (const r of rawList) {
-    const mapped = formatNicheStream("Racz", Object.assign({ title }, r), origin);
-    if (mapped) streams.push(mapped);
-  }
-  return { title, streams };
-}
-
 async function getSweetFoxStreams() {
-  return [];
-}
-
-async function getRaczStreams() {
   return [];
 }
 
@@ -97,8 +70,6 @@ async function getNetPlayzStreams() {
 module.exports = {
   formatNicheStream,
   parseSweetFoxUhdIndex,
-  parseRaczNextData,
   getSweetFoxStreams,
-  getRaczStreams,
   getNetPlayzStreams,
 };

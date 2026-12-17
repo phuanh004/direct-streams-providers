@@ -11,7 +11,7 @@
  *        - "prematch" (Strategy b): TMDB metadata pre-match only (parallel, 0 added latency).
  *        - "parallel" (Strategy c): run all enabled niche sources in parallel, keep only if weak.
  *        - "off":     disable all niche sources.
- *   4. Per-source on/off switches (NICHE_SWEETFOX, NICHE_RACZ, NICHE_NETPLAYZ) and per-source
+ *   4. Per-source on/off switches (NICHE_SWEETFOX, NICHE_NETPLAYZ) and per-source
  *      ActionBudget caps (NICHE_BUDGET_HOURLY, NICHE_BUDGET_DAILY) so niche sites never receive
  *      unbounded traffic.
  */
@@ -20,7 +20,7 @@ const { qualityRank } = require("../shared/provider-utils");
 const { createActionBudget, positiveInt } = require("../host/action-budget");
 
 const VALID_STRATEGIES = new Set(["hybrid", "weak", "prematch", "parallel", "off"]);
-const NICHE_TAGS = ["SweetFox", "Racz", "NetPlayz"];
+const NICHE_TAGS = ["SweetFox", "NetPlayz"];
 const VIDQUEEN_RE = /vidqueen/i;
 
 function resolveNicheStrategy(env) {
@@ -49,7 +49,7 @@ function isMajorWeak(majorStreams, normType) {
 
 /**
  * Selects niche providers that match a title's TMDB metadata before upstream lookup:
- *   - Vietnamese original language -> SweetFox, Racz
+ *   - Vietnamese original language -> SweetFox (racz.to dropped: shares Movy's api.wecollege.net)
  *   - Stand-up comedy keyword/genre/title -> NetPlayz
  *   - TV series -> SweetFox
  */
@@ -66,7 +66,7 @@ function matchNicheProviders(meta, normType) {
     /\bstand[- ]?up\b/.test(title);
 
   const out = [];
-  if (lang === "vi") out.push("SweetFox", "Racz");
+  if (lang === "vi") out.push("SweetFox");
   if (isStandup) out.push("NetPlayz");
   if (normType === "tv" && !out.includes("SweetFox")) out.push("SweetFox");
   return out;
