@@ -17,6 +17,19 @@ const { toIso6392 } = require("./languages");
 const { getStreams: get7MoviesStreams } = require("../7movies/index");
 const { getStreams: getMovyStreams, fetchSubtitles: fetchMovySubtitles } = require("../movy/index");
 const { getStreamResult: getFlyStreamResult } = require("../flystream/index");
+const {
+  getSweetFoxStreams,
+  getRaczStreams,
+  getNetPlayzStreams,
+} = require("./niche-providers");
+const {
+  resolveNicheStrategy,
+  isNicheSourceEnabled,
+  isMajorWeak,
+  matchNicheProviders,
+  orderTieredStreams,
+  createNicheBudgets,
+} = require("./niche-tier");
 const { CORS_HEADERS } = require("./http-constants");
 const { handleSubtitleProxy } = require("./subtitle-proxy");
 const { companionAllowed } = require("./client-address-private-network-check");
@@ -151,16 +164,26 @@ const MANIFEST = {
   },
 };
 
-// Output order: Movy first (often up to 4K), then 7Movies MP4s, then FlyStream.
+// Output order: Major tier first (Movy, 7Movies, FlyStream), then Niche tier (SweetFox, Racz,
+// NetPlayz) only under the active NICHE_STRATEGY, with VidQueen rows ranked last of all.
 const PROVIDERS = [
-  { tag: "Movy", getStreams: getMovyStreams },
-  { tag: "7Movies", getStreams: get7MoviesStreams },
+  { tag: "Movy", tier: "major", getStreams: getMovyStreams },
+  { tag: "7Movies", tier: "major", getStreams: get7MoviesStreams },
   // splitVariants: one row per HLS quality + Auto (variant URLs resolved against baseUrl below)
-  { tag: "FlyStream", getStreams: async (id, type, season, episode) => {
-    const result = await getFlyStreamResult(id, type, season, episode, { splitVariants: true });
-    return result.streams;
-  } },
+  {
+    tag: "FlyStream",
+    tier: "major",
+    getStreams: async (id, type, season, episode) => {
+      const result = await getFlyStreamResult(id, type, season, episode, { splitVariants: true });
+      return result.streams;
+    },
+  },
+  { tag: "SweetFox", tier: "niche", getStreams: getSweetFoxStreams },
+  { tag: "Racz", tier: "niche", getStreams: getRaczStreams },
+  { tag: "NetPlayz", tier: "niche", getStreams: getNetPlayzStreams },
 ];
+
+const nicheBudgets = createNicheBudgets(typeof process !== "undefined" ? process.env : {});
 
 // Each provider gets this long; a late provider is dropped from the response instead of
 // holding it open. Response time is bounded by max(deadline), not by the slowest upstream.
@@ -277,6 +300,86 @@ function handleStreams(type, rawId, baseUrl, httpsBase) {
   return work;
 }
 
+/**
+ * Runs major + niche providers under the selected strategy, applying per-source switches,
+ * ActionBudget caps, and strict tier ordering (Majors -> Niche -> VidQueen last).
+ * Exported for deterministic unit testing of all #1045 strategies.
+ */
+async function resolveTieredProviders(providers, params, opts = {}) {
+  const { tmdbId, normType, season, episode, meta } = params;
+  const env = opts.env || (typeof process !== "undefined" ? process.env : {});
+  const strategy = opts.strategy || resolveNicheStrategy(env);
+  const budgets = opts.budgets || nicheBudgets;
+  const deadlineMs = opts.deadlineMs || PROVIDER_DEADLINE_MS;
+
+  const majors = providers.filter((p) => p.tier !== "niche");
+  const enabledNiche =
+    strategy === "off"
+      ? []
+      : providers.filter((p) => p.tier === "niche" && isNicheSourceEnabled(p.tag, env));
+
+  const runProvider = (p) => {
+    if (p.tier === "niche" && budgets && typeof budgets.allow === "function") {
+      const spend = budgets.allow(p.tag);
+      if (spend && spend.ok === false) return Promise.resolve([]);
+    }
+    return withDeadline(p.getStreams(tmdbId, normType, season, episode, meta), deadlineMs, p.tag);
+  };
+
+  let preNiche = [];
+  if (strategy === "parallel") {
+    preNiche = enabledNiche;
+  } else if (strategy === "prematch" || strategy === "hybrid") {
+    const matched = new Set(matchNicheProviders(meta, normType));
+    preNiche = enabledNiche.filter((p) => matched.has(p.tag));
+  }
+
+  const [majorResults, preNicheResults] = await Promise.all([
+    Promise.all(majors.map(runProvider)),
+    Promise.all(preNiche.map(runProvider)),
+  ]);
+
+  const majorTagged = [];
+  for (let i = 0; i < majors.length; i++) {
+    const list = majorResults[i];
+    if (!Array.isArray(list)) continue;
+    for (const s of list) majorTagged.push({ stream: s, tag: majors[i].tag });
+  }
+
+  const weak = isMajorWeak(
+    majorTagged.map((x) => x.stream),
+    normType
+  );
+
+  const nicheTagged = [];
+  const keepPreNiche = strategy !== "parallel" || weak;
+  if (keepPreNiche) {
+    for (let i = 0; i < preNiche.length; i++) {
+      const list = preNicheResults[i];
+      if (!Array.isArray(list)) continue;
+      for (const s of list) nicheTagged.push({ stream: s, tag: preNiche[i].tag });
+    }
+  }
+
+  // Sequential fallback: Strategy (a) "weak" runs all enabled niche when weak;
+  // Strategy (d) "hybrid" runs remaining unmatched niche only if majors are weak and pre-match ran none.
+  if (weak && (strategy === "weak" || (strategy === "hybrid" && preNiche.length === 0))) {
+    const preSet = new Set(preNiche.map((p) => p.tag));
+    const fallbackNiche = enabledNiche.filter((p) => !preSet.has(p.tag));
+    const fbResults = await Promise.all(fallbackNiche.map(runProvider));
+    for (let i = 0; i < fallbackNiche.length; i++) {
+      const list = fbResults[i];
+      if (!Array.isArray(list)) continue;
+      for (const s of list) nicheTagged.push({ stream: s, tag: fallbackNiche[i].tag });
+    }
+  }
+
+  return orderTieredStreams(
+    majorTagged.map((x) => Object.assign({ _providerTag: x.tag }, x.stream)),
+    nicheTagged.map((x) => Object.assign({ _providerTag: x.tag }, x.stream))
+  );
+}
+
 async function resolveStreams(type, rawId, baseUrl, httpsBase) {
   try {
     const normType = type === "series" || type === "tv" ? "tv" : "movie";
@@ -287,21 +390,13 @@ async function resolveStreams(type, rawId, baseUrl, httpsBase) {
       return { streams: [] };
     }
 
-    // Query all providers in parallel, each bounded by its deadline
-    const results = await Promise.all(
-      PROVIDERS.map((p) =>
-        withDeadline(p.getStreams(tmdbId, normType, season, episode), PROVIDER_DEADLINE_MS, p.tag)
-      )
-    );
+    const ordered = await resolveTieredProviders(PROVIDERS, { tmdbId, normType, season, episode });
 
     const streams = [];
     const subMemo = new Map();
-    for (let i = 0; i < PROVIDERS.length; i++) {
-      const list = results[i];
-      if (!Array.isArray(list)) continue;
-      for (const s of list) {
-        streams.push(toStremioStream(s, PROVIDERS[i].tag, baseUrl, subMemo, httpsBase));
-      }
+    for (const s of ordered) {
+      const tag = s._providerTag || "DirectStreams";
+      streams.push(toStremioStream(s, tag, baseUrl, subMemo, httpsBase));
     }
 
     return { streams };
@@ -555,6 +650,8 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
 module.exports = {
   injectCompanionUrl,
   parseQueryParams,
+  PROVIDERS,
+  resolveTieredProviders,
   MANIFEST,
   CORS_HEADERS,
   route,
