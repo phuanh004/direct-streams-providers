@@ -45,7 +45,7 @@ function loadEnv() {
 }
 loadEnv();
 
-const { route, CORS_HEADERS } = require("./src/stremio/router");
+const { route, CORS_HEADERS, parseQueryParams } = require("./src/stremio/router");
 const { effectiveClientAddress } = require("./src/stremio/client-address-private-network-check");
 
 function hasBrowserEngine() {
@@ -116,7 +116,7 @@ async function handleRequest(req, res, scheme) {
   // WHATWG URL instead of the deprecated url.parse (DEP0169)
   const parsedUrl = new URL(req.url, "http://127.0.0.1");
   const pathname = parsedUrl.pathname || "/";
-  const query = Object.fromEntries(parsedUrl.searchParams.entries());
+  const query = parseQueryParams(parsedUrl.searchParams);
   const proto = req.headers["x-forwarded-proto"] || scheme;
   const baseUrl = `${proto}://${host}`;
 

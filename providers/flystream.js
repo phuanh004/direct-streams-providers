@@ -573,12 +573,51 @@ var require_hls_variant_playlist = __commonJS({
   "src/shared/hls-variant-playlist.js"(exports2, module2) {
     var VARIANT_BASE_TOKEN = "dsp-variant-base:";
     var VARIANT_PATH = "/hls/flystream/variant.m3u8";
+    var AUTO_PATH = "/hls/flystream/auto.m3u8";
+    var MAX_AUTO_VARIANTS = 6;
     var FLYSTREAM_VARIANT_RE = /^https:\/\/flystream\.net\/source-hls\/[0-9a-f]{32}\/asset\/[A-Za-z0-9_-]{8,2048}\.ts$/;
+    var FLYSTREAM_INDEX_RE = /^https:\/\/flystream\.net\/source-hls\/[0-9a-f]{32}\/index\.m3u8\?[A-Za-z0-9_=&.-]{1,1024}$/;
+    var QUALITY_PROFILES = {
+      "4K": { bandwidth: 16e6, resolution: "3840x2160" },
+      "1440p": { bandwidth: 9e6, resolution: "2560x1440" },
+      "1080p": { bandwidth: 5e6, resolution: "1920x1080" },
+      "720p": { bandwidth: 25e5, resolution: "1280x720" },
+      "480p": { bandwidth: 12e5, resolution: "854x480" },
+      "360p": { bandwidth: 7e5, resolution: "640x360" }
+    };
     function buildVariantUrl(variantUrl, bandwidth, width, height) {
       let qs = "u=" + encodeURIComponent(variantUrl) + "&b=" + (bandwidth > 0 ? Math.floor(bandwidth) : 1);
       if (width > 0 && height > 0)
         qs += "&r=" + width + "x" + height;
       return VARIANT_BASE_TOKEN + VARIANT_PATH + "?" + qs;
+    }
+    function buildAutoUrl(entries) {
+      if (!Array.isArray(entries))
+        return null;
+      const picked = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (let i = 0; i < entries.length && picked.length < MAX_AUTO_VARIANTS; i++) {
+        const e = entries[i];
+        if (!e || typeof e.url !== "string" || !FLYSTREAM_INDEX_RE.test(e.url) || seen.has(e.url))
+          continue;
+        seen.add(e.url);
+        const prof = e.quality && Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, e.quality) ? QUALITY_PROFILES[e.quality] : null;
+        const bw = e.bandwidth > 0 ? Math.floor(e.bandwidth) : prof ? prof.bandwidth : 1;
+        const res = typeof e.resolution === "string" && /^\d{2,5}x\d{2,5}$/.test(e.resolution) ? e.resolution : prof ? prof.resolution : "";
+        picked.push({ url: e.url, bandwidth: bw, resolution: res });
+      }
+      if (picked.length < 2)
+        return null;
+      const includeRes = picked.some((p) => !!p.resolution);
+      const parts = [];
+      for (let i = 0; i < picked.length; i++) {
+        const p = picked[i];
+        parts.push("v=" + encodeURIComponent(p.url));
+        parts.push("b=" + p.bandwidth);
+        if (includeRes)
+          parts.push("r=" + p.resolution);
+      }
+      return VARIANT_BASE_TOKEN + AUTO_PATH + "?" + parts.join("&");
     }
     function resolveVariantUrl(url, baseUrl) {
       if (typeof url !== "string" || url.indexOf(VARIANT_BASE_TOKEN) !== 0)
@@ -595,7 +634,62 @@ var require_hls_variant_playlist = __commonJS({
       const inf = "#EXT-X-STREAM-INF:BANDWIDTH=" + b + (r ? ",RESOLUTION=" + r : "");
       return { status: 200, body: "#EXTM3U\n#EXT-X-VERSION:4\n" + inf + "\n" + u + "\n" };
     }
-    module2.exports = { VARIANT_BASE_TOKEN, VARIANT_PATH, FLYSTREAM_VARIANT_RE, buildVariantUrl, resolveVariantUrl, renderVariantPlaylist };
+    function renderAutoPlaylist(query, rewriteVariantUri) {
+      const bad = { status: 400, body: "#EXTM3U\n# invalid auto master\n" };
+      const vs = query && Array.isArray(query.v) ? query.v : [];
+      if (vs.length < 2 || vs.length > MAX_AUTO_VARIANTS)
+        return bad;
+      const seen = /* @__PURE__ */ new Set();
+      for (let i = 0; i < vs.length; i++) {
+        const u = vs[i];
+        if (typeof u !== "string" || !FLYSTREAM_INDEX_RE.test(u) || seen.has(u))
+          return bad;
+        seen.add(u);
+      }
+      let bs = null;
+      if (query.b !== void 0) {
+        if (!Array.isArray(query.b) || query.b.length !== vs.length)
+          return bad;
+        for (let i = 0; i < query.b.length; i++) {
+          if (typeof query.b[i] !== "string" || !/^\d{1,10}$/.test(query.b[i]))
+            return bad;
+        }
+        bs = query.b;
+      }
+      let rs = null;
+      if (query.r !== void 0) {
+        if (!Array.isArray(query.r) || query.r.length !== vs.length)
+          return bad;
+        for (let i = 0; i < query.r.length; i++) {
+          if (typeof query.r[i] !== "string" || query.r[i] && !/^\d{2,5}x\d{2,5}$/.test(query.r[i]))
+            return bad;
+        }
+        rs = query.r;
+      }
+      const lines = ["#EXTM3U", "#EXT-X-VERSION:4"];
+      for (let i = 0; i < vs.length; i++) {
+        const bw = bs ? bs[i] : "1";
+        const res = rs && rs[i] ? ",RESOLUTION=" + rs[i] : "";
+        const outUri = typeof rewriteVariantUri === "function" ? rewriteVariantUri(vs[i]) : vs[i];
+        lines.push("#EXT-X-STREAM-INF:BANDWIDTH=" + bw + res);
+        lines.push(outUri);
+      }
+      return { status: 200, body: lines.join("\n") + "\n" };
+    }
+    module2.exports = {
+      VARIANT_BASE_TOKEN,
+      VARIANT_PATH,
+      AUTO_PATH,
+      MAX_AUTO_VARIANTS,
+      FLYSTREAM_VARIANT_RE,
+      FLYSTREAM_INDEX_RE,
+      QUALITY_PROFILES,
+      buildVariantUrl,
+      buildAutoUrl,
+      resolveVariantUrl,
+      renderVariantPlaylist,
+      renderAutoPlaylist
+    };
   }
 });
 
@@ -604,7 +698,14 @@ var require_flystream_hls_variant_expansion = __commonJS({
   "src/flystream/flystream-hls-variant-expansion.js"(exports2, module2) {
     var { fetchWithTimeout } = require_provider_utils();
     var { parseMasterPlaylist } = require_hls_master_playlist_parser();
-    var { FLYSTREAM_VARIANT_RE, buildVariantUrl } = require_hls_variant_playlist();
+    var {
+      FLYSTREAM_VARIANT_RE,
+      FLYSTREAM_INDEX_RE,
+      MAX_AUTO_VARIANTS,
+      QUALITY_PROFILES,
+      buildVariantUrl,
+      buildAutoUrl
+    } = require_hls_variant_playlist();
     function variantRowUrl(v) {
       if (/\.m3u8(?:[?#]|$)/i.test(v.url))
         return v.url;
@@ -613,6 +714,31 @@ var require_flystream_hls_variant_expansion = __commonJS({
       return null;
     }
     var SEPARATE_AUDIO_RE = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=/;
+    var MASTER_TAG_RE = /#EXT-X-STREAM-INF/i;
+    function hashMediaTimeline(text) {
+      if (typeof text !== "string" || !text)
+        return null;
+      if (MASTER_TAG_RE.test(text) || SEPARATE_AUDIO_RE.test(text))
+        return null;
+      const re = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/gm;
+      let count = 0;
+      let h1 = 2166136261;
+      let h2 = 2654435761;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const ms = Math.round(parseFloat(m[1]) * 1e3);
+        if (!isFinite(ms))
+          continue;
+        count++;
+        h1 = Math.imul(h1 ^ ms & 65535, 16777619);
+        h1 = Math.imul(h1 ^ ms >>> 16 & 65535, 16777619);
+        h2 = Math.imul(h2 ^ ms + count, 2246822507);
+        h2 = Math.imul(h2 ^ h2 >>> 13, 3266489909);
+      }
+      if (count === 0)
+        return null;
+      return count + ":" + (h1 >>> 0).toString(16) + ":" + (h2 >>> 0).toString(16);
+    }
     function qualityFromResolution(width, height) {
       const byHeight = (h) => h >= 2e3 ? 2160 : h >= 1300 ? 1440 : h >= 1e3 ? 1080 : h >= 700 ? 720 : h >= 460 ? 480 : h ? 360 : 0;
       const byWidth = (w) => w >= 3200 ? 2160 : w >= 2400 ? 1440 : w >= 1700 ? 1080 : w >= 1100 ? 720 : w >= 800 ? 480 : w ? 360 : 0;
@@ -631,23 +757,32 @@ var require_flystream_hls_variant_expansion = __commonJS({
       const rest = (lines[1] || "").split(" \xB7 ").slice(1);
       return [head, [label].concat(extra || [], rest).filter(Boolean).join(" \xB7 ")].join("\n");
     }
+    function autoTitleFor(stream, label) {
+      const lines = String(stream.title || "").split("\n");
+      const head = lines[0].replace(/ · (?:\d{3,4}p|4K|Auto)$/i, "");
+      const rest = (lines[1] || "").split(" \xB7 ").slice(1).filter((part) => !stream.size || part !== stream.size);
+      return [head, [label].concat(rest).filter(Boolean).join(" \xB7 ")].join("\n");
+    }
     function expandStream(stream, timeoutMs) {
       return __async(this, null, function* () {
         if (!/\.m3u8(?:[?#]|$)/i.test(stream.url))
-          return [stream];
+          return { rows: [stream], single: null };
         try {
           const res = yield fetchWithTimeout(stream.url, { headers: stream.headers || {} }, timeoutMs, "FlyStream master");
           if (!res || !res.ok)
-            return [stream];
+            return { rows: [stream], single: null };
           const text = yield res.text();
           if (SEPARATE_AUDIO_RE.test(text))
-            return [stream];
+            return { rows: [stream], single: null };
           const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
-          if (variants.length < 2)
-            return [stream];
+          if (variants.length < 2) {
+            const timelineHash = hashMediaTimeline(text);
+            const single = timelineHash && FLYSTREAM_INDEX_RE.test(stream.url) && Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality) ? { stream, timelineHash, quality: stream.quality } : null;
+            return { rows: [stream], single };
+          }
           const urls = variants.map(variantRowUrl);
           if (urls.some((u) => !u))
-            return [stream];
+            return { rows: [stream], single: null };
           const prefix = namePrefix(stream.name);
           const rows = [];
           let top = null;
@@ -668,7 +803,7 @@ var require_flystream_hls_variant_expansion = __commonJS({
             );
           }
           if (rows.length < 2)
-            return [stream];
+            return { rows: [stream], single: null };
           const best = rows.reduce((a, b) => rank(b.quality) > rank(a.quality) ? b : a).quality;
           rows.push(
             Object.assign({}, stream, {
@@ -677,9 +812,9 @@ var require_flystream_hls_variant_expansion = __commonJS({
               quality: "Auto"
             })
           );
-          return rows;
+          return { rows, single: null };
         } catch (_) {
-          return [stream];
+          return { rows: [stream], single: null };
         }
       });
     }
@@ -691,19 +826,53 @@ var require_flystream_hls_variant_expansion = __commonJS({
         const parts = yield Promise.all(streams.map((s) => expandStream(s, timeoutMs)));
         const out = [];
         const seen = /* @__PURE__ */ new Set();
+        const pushUnique = (s) => {
+          const key = s.url + "|" + s.quality;
+          if (seen.has(key))
+            return;
+          seen.add(key);
+          out.push(s);
+        };
+        const singleGroups = /* @__PURE__ */ new Map();
         for (const part of parts) {
-          for (const s of part) {
-            const key = s.url + "|" + s.quality;
-            if (seen.has(key))
-              continue;
-            seen.add(key);
-            out.push(s);
+          for (const s of part.rows)
+            pushUnique(s);
+          if (part.single) {
+            let group = singleGroups.get(part.single.timelineHash);
+            if (!group) {
+              group = [];
+              singleGroups.set(part.single.timelineHash, group);
+            }
+            group.push(part.single);
           }
+        }
+        for (const group of singleGroups.values()) {
+          const byQuality = /* @__PURE__ */ new Map();
+          for (const item of group) {
+            if (!byQuality.has(item.quality))
+              byQuality.set(item.quality, item);
+          }
+          if (byQuality.size < 2)
+            continue;
+          const entries = Array.from(byQuality.values()).sort((a, b) => rank(b.quality) - rank(a.quality)).slice(0, MAX_AUTO_VARIANTS);
+          const autoUrl = buildAutoUrl(entries.map((e) => ({ url: e.stream.url, quality: e.quality })));
+          if (!autoUrl)
+            continue;
+          const base = entries[0].stream;
+          const best = entries[0].quality;
+          const autoRow = Object.assign({}, base, {
+            name: "FlyStream - Auto",
+            title: autoTitleFor(base, `Auto (up to ${best})`),
+            url: autoUrl,
+            quality: "Auto"
+          });
+          delete autoRow.size;
+          pushUnique(autoRow);
         }
         return out;
       });
     }
-    module2.exports = { expandHlsVariants: expandHlsVariants2, qualityFromResolution };
+    module2.exports = { expandHlsVariants: expandHlsVariants2, qualityFromResolution, hashMediaTimeline };
   }
 });
 

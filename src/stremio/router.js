@@ -20,10 +20,17 @@ const { getStreamResult: getFlyStreamResult } = require("../flystream/index");
 const { CORS_HEADERS } = require("./http-constants");
 const { handleSubtitleProxy } = require("./subtitle-proxy");
 const { companionAllowed } = require("./client-address-private-network-check");
-const { VARIANT_PATH, resolveVariantUrl, renderVariantPlaylist } = require("../shared/hls-variant-playlist");
+const {
+  VARIANT_PATH,
+  AUTO_PATH,
+  resolveVariantUrl,
+  renderVariantPlaylist,
+  renderAutoPlaylist,
+} = require("../shared/hls-variant-playlist");
 const { fetchWithTimeout } = require("../shared/provider-utils");
 const {
   MEDIA_PATH: STREMIO_MEDIA_PATH,
+  mediaUrl: stremioMediaUrl,
   httpsBaseFrom,
   stremioRowUrl,
   serveMediaPlaylist,
@@ -52,11 +59,27 @@ function companionMeta(query) {
   return { title, imdbId, year };
 }
 
-// The Stremio media route fetches FlyStream with forwarded cookies, so it is LAN-only too.
+// Parses URLSearchParams into a plain object while preserving repeated keys as arrays
+// (needed by /hls/flystream/auto.m3u8?v=...&v=...). Single-occurrence keys remain strings.
+function parseQueryParams(searchParams) {
+  const query = {};
+  for (const [k, v] of searchParams.entries()) {
+    if (Object.prototype.hasOwnProperty.call(query, k)) {
+      if (Array.isArray(query[k])) query[k].push(v);
+      else query[k] = [query[k], v];
+    } else {
+      query[k] = v;
+    }
+  }
+  return query;
+}
+
+// The Stremio media route and synthesized Auto master are LAN-only too.
 const COMPANION_PATHS = new Set([
   "/companion/flystream",
   "/api/flystream/streams",
   "/companion/flystream/cookies",
+  AUTO_PATH,
   STREMIO_MEDIA_PATH,
 ]);
 
@@ -427,6 +450,30 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
     };
   }
 
+  // Route 5d: synthesized adaptive HLS master combining separate single-quality FlyStream
+  // sources that share one #EXTINF timeline. LAN-only, allowlisted URLs only, zero upstream
+  // requests. In Stremio mode (?stremio=1), each variant points through the HTTPS media route.
+  if (cleanPath === AUTO_PATH) {
+    let rewriteUri = null;
+    if (query.stremio === "1") {
+      const hb = httpsBaseFrom(baseUrl, STREMIO_HLS_HTTPS_PORT);
+      if (!hb) {
+        return {
+          status: 503,
+          headers: { "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" },
+          body: "#EXTM3U\n# https listener not configured\n",
+        };
+      }
+      rewriteUri = (u) => stremioMediaUrl(hb, u);
+    }
+    const r = renderAutoPlaylist(query, rewriteUri);
+    return {
+      status: r.status,
+      headers: { "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" },
+      body: r.body,
+    };
+  }
+
   // Route 5c: Stremio-safe FlyStream playlist (fetches upstream with the forwarded headers).
   if (cleanPath === STREMIO_MEDIA_PATH) {
     const r = await serveMediaPlaylist(
@@ -487,6 +534,7 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
 
 module.exports = {
   injectCompanionUrl,
+  parseQueryParams,
   MANIFEST,
   CORS_HEADERS,
   route,

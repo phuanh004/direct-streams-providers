@@ -293,6 +293,14 @@ GET /hls/flystream/variant.m3u8?u=<variant url>&b=<bandwidth>&r=<WxH>
 
 The player then loads the variant and its segments straight from flystream.net with the stream's headers; the server never fetches anything for this route, and it accepts only the exact FlyStream variant URL shape (anything else → 400). Splitting happens on the server only (Stremio/WuPlay `/stream` and the companion route), within the 8 s lookup budget.
 
+Some titles come back as separate single-quality media playlists instead of one master (e.g. `S1` 2160p, `S2` 1080p, `S3` 720p, `S4` 480p). While `expandHlsVariants` already fetches each playlist, it hashes the `#EXTINF` durations; when 2–6 allowlisted single-quality sources share the exact same timeline and have distinct qualities, the server adds one **FlyStream - Auto** row pointing at a synthesized master:
+
+```text
+GET /hls/flystream/auto.m3u8?v=<playlist>&b=<bw>&r=<WxH>&v=...
+```
+
+This route is LAN-only, makes zero upstream requests, estimates `BANDWIDTH` / `RESOLUTION` per quality class, and validates every `v` against `FLYSTREAM_INDEX_RE` (digits-only `b`/`r`, no CR/LF). Under `/stremio/`, the row points at the HTTPS listener with `?stremio=1`, which rewrites each variant entry through `/hls/flystream/media.m3u8` so Stremio's proxy never hits `.tsnull`. Code: `src/shared/hls-variant-playlist.js`, `src/flystream/flystream-hls-variant-expansion.js`; test: `test-flystream-auto-row-offline.js`.
+
 ## 9. Stable Address
 
 Clients pin the companion address twice: the Nuvio repository URL and `FLYSTREAM_COMPANION_URL` (injected into the served provider). Use the mDNS hostname for both, or give the host a DHCP reservation on the router. On a systemd install, set the URL with a drop-in instead of editing `.env`:

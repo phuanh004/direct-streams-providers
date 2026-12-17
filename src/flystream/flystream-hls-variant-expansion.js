@@ -15,7 +15,14 @@
 
 const { fetchWithTimeout } = require("../shared/provider-utils");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
-const { FLYSTREAM_VARIANT_RE, buildVariantUrl } = require("../shared/hls-variant-playlist");
+const {
+  FLYSTREAM_VARIANT_RE,
+  FLYSTREAM_INDEX_RE,
+  MAX_AUTO_VARIANTS,
+  QUALITY_PROFILES,
+  buildVariantUrl,
+  buildAutoUrl,
+} = require("../shared/hls-variant-playlist");
 
 // Row URL for one variant: a real .m3u8 is used as is; FlyStream's disguised ".ts" variant playlists
 // go through the server's single-variant master (see shared/hls-variant-playlist.js); any other
@@ -27,6 +34,35 @@ function variantRowUrl(v) {
 }
 
 const SEPARATE_AUDIO_RE = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=/;
+const MASTER_TAG_RE = /#EXT-X-STREAM-INF/i;
+
+/**
+ * Computes a deterministic timeline fingerprint from a single-rendition media playlist's #EXTINF
+ * durations (count + two 32-bit FNV-1a hashes over millisecond-rounded durations).
+ * Pure ECMAScript (QuickJS/Hermes safe), O(m) single-pass regex scan, O(1) space.
+ *
+ * Returns null for master playlists, separate-audio playlists, or playlists with no #EXTINF lines.
+ */
+function hashMediaTimeline(text) {
+  if (typeof text !== "string" || !text) return null;
+  if (MASTER_TAG_RE.test(text) || SEPARATE_AUDIO_RE.test(text)) return null;
+  const re = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/gm;
+  let count = 0;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const ms = Math.round(parseFloat(m[1]) * 1000);
+    if (!isFinite(ms)) continue;
+    count++;
+    h1 = Math.imul(h1 ^ (ms & 0xffff), 0x01000193);
+    h1 = Math.imul(h1 ^ ((ms >>> 16) & 0xffff), 0x01000193);
+    h2 = Math.imul(h2 ^ (ms + count), 0x85ebca6b);
+    h2 = Math.imul(h2 ^ (h2 >>> 13), 0xc2b2ae35);
+  }
+  if (count === 0) return null;
+  return count + ":" + (h1 >>> 0).toString(16) + ":" + (h2 >>> 0).toString(16);
+}
 
 // Quality class from a variant's resolution. Widescreen encodes keep the width of their class but
 // a shorter height (1920x800 is a 1080p encode), so the larger of the width and height classes wins.
@@ -53,17 +89,38 @@ function titleFor(stream, label, extra) {
   return [head, [label].concat(extra || [], rest).filter(Boolean).join(" · ")].join("\n");
 }
 
+// Title for a synthesized Auto row across separate single-quality sources: drop the source's
+// per-file size (specific to one encode) while keeping codec and title.
+function autoTitleFor(stream, label) {
+  const lines = String(stream.title || "").split("\n");
+  const head = lines[0].replace(/ · (?:\d{3,4}p|4K|Auto)$/i, "");
+  const rest = (lines[1] || "")
+    .split(" · ")
+    .slice(1)
+    .filter((part) => !stream.size || part !== stream.size);
+  return [head, [label].concat(rest).filter(Boolean).join(" · ")].join("\n");
+}
+
 async function expandStream(stream, timeoutMs) {
-  if (!/\.m3u8(?:[?#]|$)/i.test(stream.url)) return [stream];
+  if (!/\.m3u8(?:[?#]|$)/i.test(stream.url)) return { rows: [stream], single: null };
   try {
     const res = await fetchWithTimeout(stream.url, { headers: stream.headers || {} }, timeoutMs, "FlyStream master");
-    if (!res || !res.ok) return [stream];
+    if (!res || !res.ok) return { rows: [stream], single: null };
     const text = await res.text();
-    if (SEPARATE_AUDIO_RE.test(text)) return [stream];
+    if (SEPARATE_AUDIO_RE.test(text)) return { rows: [stream], single: null };
     const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
-    if (variants.length < 2) return [stream];
+    if (variants.length < 2) {
+      const timelineHash = hashMediaTimeline(text);
+      const single =
+        timelineHash &&
+        FLYSTREAM_INDEX_RE.test(stream.url) &&
+        Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality)
+          ? { stream, timelineHash, quality: stream.quality }
+          : null;
+      return { rows: [stream], single };
+    }
     const urls = variants.map(variantRowUrl);
-    if (urls.some((u) => !u)) return [stream];
+    if (urls.some((u) => !u)) return { rows: [stream], single: null };
 
     const prefix = namePrefix(stream.name);
     const rows = [];
@@ -82,7 +139,7 @@ async function expandStream(stream, timeoutMs) {
         })
       );
     }
-    if (rows.length < 2) return [stream];
+    if (rows.length < 2) return { rows: [stream], single: null };
     const best = rows.reduce((a, b) => (rank(b.quality) > rank(a.quality) ? b : a)).quality;
     rows.push(
       Object.assign({}, stream, {
@@ -91,9 +148,9 @@ async function expandStream(stream, timeoutMs) {
         quality: "Auto",
       })
     );
-    return rows;
+    return { rows, single: null };
   } catch (_) {
-    return [stream];
+    return { rows: [stream], single: null };
   }
 }
 
@@ -104,22 +161,58 @@ function rank(q) {
 /**
  * @param {Array} streams mapped FlyStream streams (each with url, name, title, headers)
  * @param {number} timeoutMs per-master bound; all masters are fetched in parallel
- * @returns {Promise<Array>} variant rows + Auto row per splittable master, others unchanged;
- *   duplicate URLs dropped.
+ * @returns {Promise<Array>} variant rows + Auto row per splittable master, synthesized Auto row
+ *   for aligned single-quality sources (2+ distinct qualities sharing one #EXTINF timeline),
+ *   others unchanged; duplicate URLs dropped.
  */
 async function expandHlsVariants(streams, timeoutMs) {
   const parts = await Promise.all(streams.map((s) => expandStream(s, timeoutMs)));
   const out = [];
   const seen = new Set();
+  const pushUnique = (s) => {
+    const key = s.url + "|" + s.quality;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+
+  const singleGroups = new Map();
   for (const part of parts) {
-    for (const s of part) {
-      const key = s.url + "|" + s.quality;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(s);
+    for (const s of part.rows) pushUnique(s);
+    if (part.single) {
+      let group = singleGroups.get(part.single.timelineHash);
+      if (!group) {
+        group = [];
+        singleGroups.set(part.single.timelineHash, group);
+      }
+      group.push(part.single);
     }
   }
+
+  for (const group of singleGroups.values()) {
+    const byQuality = new Map();
+    for (const item of group) {
+      if (!byQuality.has(item.quality)) byQuality.set(item.quality, item);
+    }
+    if (byQuality.size < 2) continue;
+    const entries = Array.from(byQuality.values())
+      .sort((a, b) => rank(b.quality) - rank(a.quality))
+      .slice(0, MAX_AUTO_VARIANTS);
+    const autoUrl = buildAutoUrl(entries.map((e) => ({ url: e.stream.url, quality: e.quality })));
+    if (!autoUrl) continue;
+    const base = entries[0].stream;
+    const best = entries[0].quality;
+    const autoRow = Object.assign({}, base, {
+      name: "FlyStream - Auto",
+      title: autoTitleFor(base, `Auto (up to ${best})`),
+      url: autoUrl,
+      quality: "Auto",
+    });
+    delete autoRow.size;
+    pushUnique(autoRow);
+  }
+
   return out;
 }
 
-module.exports = { expandHlsVariants, qualityFromResolution };
+module.exports = { expandHlsVariants, qualityFromResolution, hashMediaTimeline };
