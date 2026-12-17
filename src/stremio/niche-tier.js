@@ -49,8 +49,8 @@ function isMajorWeak(majorStreams, normType) {
 
 /**
  * Selects niche providers that match a title's TMDB metadata before upstream lookup:
- *   - Vietnamese original language -> SweetFox (racz.to dropped: shares Movy's api.wecollege.net)
- *   - Stand-up comedy keyword/genre/title -> NetPlayz
+ *   - Vietnamese original language -> NetPlayz (Blue VN direct HLS; racz.to dropped)
+ *   - Stand-up comedy keyword/genre/title -> NetPlayz (Bongx direct MP4)
  *   - TV series -> SweetFox
  */
 function matchNicheProviders(meta, normType) {
@@ -66,8 +66,8 @@ function matchNicheProviders(meta, normType) {
     /\bstand[- ]?up\b/.test(title);
 
   const out = [];
-  if (lang === "vi") out.push("SweetFox");
-  if (isStandup) out.push("NetPlayz");
+  if (lang === "vi") out.push("NetPlayz");
+  if (isStandup && !out.includes("NetPlayz")) out.push("NetPlayz");
   if (normType === "tv" && !out.includes("SweetFox")) out.push("SweetFox");
   return out;
 }

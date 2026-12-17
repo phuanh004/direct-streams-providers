@@ -44,6 +44,11 @@ stub("src/flystream/index.js", { getStreamResult: async (...args) => {
   if (flyMode === "empty") return { streams: [] };
   return { streams: await fly(...args) };
 } });
+stub("src/stremio/niche-providers.js", {
+  getSweetFoxStreams: async () => [],
+  getNetPlayzStreams: async () => [],
+  fetchNicheMetadata: async () => ({}),
+});
 
 const { route, handleStreams } = require("./src/stremio/router");
 
