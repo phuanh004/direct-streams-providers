@@ -31,7 +31,8 @@ const { expandHlsVariants } = require("./flystream-hls-variant-expansion");
 // (WuPlay / Stremio). Split only if this much is left after the API call, bounded per master.
 const LOOKUP_BUDGET_MS = 8000;
 const MIN_SPLIT_MS = 600;
-const MAX_SPLIT_MS = 2500;
+const MAX_SPLIT_MS = 4500;
+const LATE_SPLIT_MS = 12000;
 
 // Bounded LRU cache. Misses are cached too (shorter), so a client retrying the same title
 // does not send the site another request each time.
@@ -204,12 +205,12 @@ async function getStreamResult(tmdbId, mediaType = "movie", season = 1, episode 
 // Split masters into variant rows when time allows. Only the server's router asks for it
 // (opts.splitVariants): variant rows carry a base-URL placeholder that only the router resolves.
 // Streams from a companion are already split.
-async function splitVariants(result, startedAt, opts) {
+async function splitVariants(result, startedAt, opts, info) {
   if (!result.ok) return [];
   if (!(opts && opts.splitVariants) || !result.streams.length || result.via === "companion") return result.streams;
   const left = startedAt ? LOOKUP_BUDGET_MS - (Date.now() - startedAt) : MAX_SPLIT_MS;
   if (left < MIN_SPLIT_MS) return result.streams;
-  return expandHlsVariants(result.streams, Math.min(MAX_SPLIT_MS, left));
+  return expandHlsVariants(result.streams, Math.min(MAX_SPLIT_MS, left), info);
 }
 
 async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
@@ -256,7 +257,8 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
         .catch(() => {});
     }
 
-    const streams = sortByQuality(await splitVariants(result, startedAt, opts));
+    const splitInfo = {};
+    const streams = sortByQuality(await splitVariants(result, startedAt, opts, splitInfo));
     const ttl = !result.ok ? FAILURE_TTL_MS : streams.length ? CACHE_TTL_MS : EMPTY_TTL_MS;
     const outcome = { streams };
     if (!result.ok) {
@@ -264,6 +266,29 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
     }
     streamCache.set(cacheKey, outcome, ttl);
     if (result.ok) console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
+
+    // Late Auto synthesis: large single-quality media playlists (~474 KB each) can overrun
+    // MAX_SPLIT_MS on the first request; finish downloading in the background and update the
+    // cache so the next request gets the synthesized Auto row immediately.
+    if (
+      opts &&
+      opts.splitVariants &&
+      result.ok &&
+      result.via !== "companion" &&
+      result.streams.length >= 2 &&
+      splitInfo.hadTimeout &&
+      !splitInfo.synthesizedAuto
+    ) {
+      expandHlsVariants(result.streams, LATE_SPLIT_MS)
+        .then((bgStreams) => {
+          if (bgStreams && bgStreams.length > streams.length) {
+            streamCache.set(cacheKey, { streams: sortByQuality(bgStreams) }, CACHE_TTL_MS);
+            console.log(`[FlyStream] late Auto synthesis cached: ${bgStreams.length} stream(s) for ${cacheKey}`);
+          }
+        })
+        .catch(() => {});
+    }
+
     return outcome;
   } catch (err) {
     console.error("[FlyStream] getStreams error:", err.message || err);

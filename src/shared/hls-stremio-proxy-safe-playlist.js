@@ -23,11 +23,16 @@
  * Time and space O(n) in the playlist size.
  */
 
-const { FLYSTREAM_VARIANT_RE, VARIANT_BASE_TOKEN, VARIANT_PATH } = require("./hls-variant-playlist");
+const {
+  FLYSTREAM_VARIANT_RE,
+  FLYSTREAM_INDEX_RE,
+  VARIANT_BASE_TOKEN,
+  VARIANT_PATH,
+  AUTO_PATH,
+  MAX_AUTO_VARIANTS,
+} = require("./hls-variant-playlist");
 
 const MEDIA_PATH = "/hls/flystream/media.m3u8";
-// Master or media playlist as the FlyStream API returns it (`index.m3u8?cv=...`, `?dseg=1`).
-const FLYSTREAM_INDEX_RE = /^https:\/\/flystream\.net\/source-hls\/[0-9a-f]{32}\/index\.m3u8\?[A-Za-z0-9_=&.-]{1,1024}$/;
 const FORWARDED_HEADERS = ["cookie", "referer", "user-agent"];
 const MAX_PLAYLIST_BYTES = 8 * 1024 * 1024;
 
@@ -62,6 +67,15 @@ function httpsBaseFrom(baseUrl, httpsPort) {
  */
 function stremioRowUrl(url, httpsBase) {
   if (!httpsBase || typeof url !== "string") return url;
+  const autoPrefix = VARIANT_BASE_TOKEN + AUTO_PATH + "?";
+  if (url.indexOf(autoPrefix) === 0) {
+    const qs = url.slice(autoPrefix.length);
+    const vs = new URLSearchParams(qs).getAll("v");
+    if (vs.length >= 2 && vs.length <= MAX_AUTO_VARIANTS && vs.every((u) => FLYSTREAM_INDEX_RE.test(u))) {
+      return httpsBase + AUTO_PATH + "?stremio=1&" + qs;
+    }
+    return url;
+  }
   let target = url;
   if (url.indexOf(VARIANT_BASE_TOKEN + VARIANT_PATH + "?") === 0) {
     target = new URLSearchParams(url.slice(url.indexOf("?") + 1)).get("u") || "";
@@ -156,6 +170,7 @@ module.exports = {
   MEDIA_PATH,
   FLYSTREAM_INDEX_RE,
   isAllowedPlaylistUrl,
+  mediaUrl,
   httpsBaseFrom,
   stremioRowUrl,
   rewritePlaylist,

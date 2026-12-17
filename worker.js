@@ -4,7 +4,7 @@
  * Deploy to Cloudflare Workers for free zero-maintenance 24/7 hosting.
  */
 
-import { route, CORS_HEADERS } from "./src/stremio/router.js";
+import { route, CORS_HEADERS, parseQueryParams } from "./src/stremio/router.js";
 
 export default {
   async fetch(request) {
@@ -23,7 +23,7 @@ export default {
     }
 
     const url = new URL(request.url);
-    const query = Object.fromEntries(url.searchParams.entries());
+    const query = parseQueryParams(url.searchParams);
     const baseUrl = `${url.protocol}//${url.host}`;
     // Companion routes are LAN-only; on Workers the client is always a public address.
     const clientAddress = request.headers.get("cf-connecting-ip") || "";
