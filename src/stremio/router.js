@@ -20,6 +20,7 @@ const { getStreamResult: getFlyStreamResult } = require("../flystream/index");
 const {
   getSweetFoxStreams,
   getNetPlayzStreams,
+  fetchNicheMetadata,
 } = require("./niche-providers");
 const {
   resolveNicheStrategy,
@@ -316,26 +317,45 @@ async function resolveTieredProviders(providers, params, opts = {}) {
       ? []
       : providers.filter((p) => p.tier === "niche" && isNicheSourceEnabled(p.tag, env));
 
-  const runProvider = (p) => {
+  const runProvider = (p, resolvedMeta) => {
     if (p.tier === "niche" && budgets && typeof budgets.allow === "function") {
       const spend = budgets.allow(p.tag);
       if (spend && spend.ok === false) return Promise.resolve([]);
     }
-    return withDeadline(p.getStreams(tmdbId, normType, season, episode, meta), deadlineMs, p.tag);
+    return withDeadline(p.getStreams(tmdbId, normType, season, episode, resolvedMeta), deadlineMs, p.tag);
   };
 
+  // Launch majors immediately with zero added delay.
+  const majorsPromise = Promise.all(majors.map((p) => runProvider(p, meta)));
+
+  let resolvedMeta = meta;
   let preNiche = [];
+  let preNichePromise;
+
   if (strategy === "parallel") {
     preNiche = enabledNiche;
+    preNichePromise = Promise.all(preNiche.map((p) => runProvider(p, resolvedMeta)));
   } else if (strategy === "prematch" || strategy === "hybrid") {
-    const matched = new Set(matchNicheProviders(meta, normType));
-    preNiche = enabledNiche.filter((p) => matched.has(p.tag));
+    if (resolvedMeta || typeof opts.fetchMeta !== "function" || enabledNiche.length === 0) {
+      const matched = new Set(matchNicheProviders(resolvedMeta, normType));
+      preNiche = enabledNiche.filter((p) => matched.has(p.tag));
+      preNichePromise = Promise.all(preNiche.map((p) => runProvider(p, resolvedMeta)));
+    } else {
+      // Fetch TMDB metadata concurrently with majors; launch matched niche providers immediately on arrival.
+      preNichePromise = Promise.resolve(opts.fetchMeta(tmdbId, normType))
+        .catch(() => ({}))
+        .then((fetched) => {
+          resolvedMeta = fetched || {};
+          const matched = new Set(matchNicheProviders(resolvedMeta, normType));
+          preNiche = enabledNiche.filter((p) => matched.has(p.tag));
+          return Promise.all(preNiche.map((p) => runProvider(p, resolvedMeta)));
+        });
+    }
+  } else {
+    preNichePromise = Promise.resolve([]);
   }
 
-  const [majorResults, preNicheResults] = await Promise.all([
-    Promise.all(majors.map(runProvider)),
-    Promise.all(preNiche.map(runProvider)),
-  ]);
+  const [majorResults, preNicheResults] = await Promise.all([majorsPromise, preNichePromise]);
 
   const majorTagged = [];
   for (let i = 0; i < majors.length; i++) {
@@ -364,7 +384,7 @@ async function resolveTieredProviders(providers, params, opts = {}) {
   if (weak && (strategy === "weak" || (strategy === "hybrid" && preNiche.length === 0))) {
     const preSet = new Set(preNiche.map((p) => p.tag));
     const fallbackNiche = enabledNiche.filter((p) => !preSet.has(p.tag));
-    const fbResults = await Promise.all(fallbackNiche.map(runProvider));
+    const fbResults = await Promise.all(fallbackNiche.map((p) => runProvider(p, resolvedMeta)));
     for (let i = 0; i < fallbackNiche.length; i++) {
       const list = fbResults[i];
       if (!Array.isArray(list)) continue;
@@ -388,7 +408,11 @@ async function resolveStreams(type, rawId, baseUrl, httpsBase) {
       return { streams: [] };
     }
 
-    const ordered = await resolveTieredProviders(PROVIDERS, { tmdbId, normType, season, episode });
+    const ordered = await resolveTieredProviders(
+      PROVIDERS,
+      { tmdbId, normType, season, episode },
+      { fetchMeta: fetchNicheMetadata }
+    );
 
     const streams = [];
     const subMemo = new Map();

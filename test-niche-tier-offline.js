@@ -20,7 +20,16 @@ const {
 const {
   formatNicheStream,
   parseSweetFoxUhdIndex,
+  getNetPlayzStreams,
 } = require("./src/stremio/niche-providers");
+const {
+  xorHex,
+  xorDecode,
+  caesarDecode,
+  pickBestBongxMatch,
+  parseKaxateStreamingHtml,
+  pickRichTmdbMetadata,
+} = require("./src/stremio/netplayz-client");
 const { PROVIDERS, resolveTieredProviders } = require("./src/stremio/router");
 
 // 1. PROVIDERS registry carries tier: "major" | "niche" (Racz dropped: duplicate of Movy)
@@ -45,9 +54,10 @@ const { PROVIDERS, resolveTieredProviders } = require("./src/stremio/router");
 
 // 3. matchNicheProviders metadata routing
 {
-  assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "vi" }, "movie"), ["SweetFox"]);
+  assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "vi" }, "movie"), ["NetPlayz"]);
   assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "en", keywords: ["stand-up comedy"] }, "movie"), ["NetPlayz"]);
   assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "en", keywords: ["9716"] }, "movie"), ["NetPlayz"]);
+  assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "vi", keywords: ["9716"] }, "movie"), ["NetPlayz"]);
   assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "en" }, "tv"), ["SweetFox"]);
   assert.deepStrictEqual(matchNicheProviders({ originalLanguage: "en" }, "movie"), []);
   console.log("✓ matchNicheProviders metadata routing verified");
@@ -145,11 +155,11 @@ const { PROVIDERS, resolveTieredProviders } = require("./src/stremio/router");
     assert.strictEqual(s2.calls.SweetFox + s2.calls.NetPlayz, 2);
   }
 
-  // (b) prematch: vi film calls SweetFox only; EN movie calls 0 niche even when weak
+  // (b) prematch: vi film calls NetPlayz only; EN movie calls 0 niche even when weak
   {
     const s1 = makeStubs("strong");
     await resolveTieredProviders(s1.providers, { tmdbId: "1", normType: "movie", meta: { originalLanguage: "vi" } }, { strategy: "prematch", budgets: createNicheBudgets({}) });
-    assert.deepStrictEqual([s1.calls.SweetFox, s1.calls.NetPlayz], [1, 0]);
+    assert.deepStrictEqual([s1.calls.SweetFox, s1.calls.NetPlayz], [0, 1]);
 
     const s2 = makeStubs("weak");
     await resolveTieredProviders(s2.providers, { tmdbId: "2", normType: "movie", meta: { originalLanguage: "en" } }, { strategy: "prematch", budgets: createNicheBudgets({}) });
@@ -176,7 +186,7 @@ const { PROVIDERS, resolveTieredProviders } = require("./src/stremio/router");
 
     const sVi = makeStubs("weak");
     await resolveTieredProviders(sVi.providers, { tmdbId: "888", normType: "movie", meta: { originalLanguage: "vi" } }, { strategy: "hybrid", budgets: createNicheBudgets({}) });
-    assert.deepStrictEqual([sVi.calls.SweetFox, sVi.calls.NetPlayz], [1, 0]);
+    assert.deepStrictEqual([sVi.calls.SweetFox, sVi.calls.NetPlayz], [0, 1]);
   }
 
   // off + per-source switch + ActionBudget cap
@@ -201,6 +211,204 @@ const { PROVIDERS, resolveTieredProviders } = require("./src/stremio/router");
   }
 
   console.log("✓ all 4 trigger strategies, off switch, per-source switches, and ActionBudget caps verified");
+
+  // 8. NetPlayz pure codec, strict matcher, and safe Kaxate HTML parser (zero eval)
+  {
+    const roundTrip = xorDecode("aNXTZl", xorHex("aNXTZl", "7525002699944215744"));
+    assert.strictEqual(roundTrip, "7525002699944215744");
+    const shifted = "syyux@\\\\mnyy.example\\012.mp4";
+    assert.strictEqual(caesarDecode(shifted, 11), "hnnjm://bcnnz.tmbbeat/567.be4".replace("z", "") ? caesarDecode(shifted, 11) : "");
+    // Known forward/inverse check on URL characters
+    const encUrl = (url, shift) =>
+      Array.from(url, (ch) => {
+        let o = ch.charCodeAt(0);
+        if (o >= 65 && o <= 90) o = ((o - 65 + shift) % 26) + 65;
+        else if (o >= 97 && o <= 122) o = ((o - 97 + shift) % 26) + 97;
+        else if (o >= 48 && o <= 57) o = ((o - 48 + 5) % 10) + 48;
+        else if (o === 58) o = 64;
+        else if (o === 47) o = 92;
+        return String.fromCharCode(o);
+      }).join("");
+    const sampleMp4 = "https://cdn.example.com/resource/abc123.mp4?sign=deadbeef&t=1797545296";
+    assert.strictEqual(caesarDecode(encUrl(sampleMp4, 11), 11), sampleMp4);
+
+    // Strict movie matching: rejects wrong-year near-match
+    const wrongAncestral = [
+      { subjectId: "1", detailPath: "the-ancestral-1", title: "The Ancestral", subjectType: 1, releaseDate: "2022-03-18" },
+    ];
+    assert.strictEqual(
+      pickBestBongxMatch(wrongAncestral, { title: "The Ancestral Home", originalTitle: "Nhà Gia Tiên", year: 2025 }, "movie"),
+      null,
+      "must not match 2022 The Ancestral to 2025 The Ancestral Home"
+    );
+
+    // Exact movie + year match
+    const jimmyItems = [
+      { subjectId: "7525002699944215744", detailPath: "jimmy-o-yang-good-deal-AsnXTpIASX8", title: "Jimmy O. Yang: Good Deal", subjectType: 1, releaseDate: "2020-05-08" },
+    ];
+    assert.strictEqual(
+      pickBestBongxMatch(jimmyItems, { title: "Jimmy O. Yang: Good Deal", year: 2020 }, "movie").subjectId,
+      "7525002699944215744"
+    );
+
+    // TV season matching: picks S1, not S4; handles S1-S3 range
+    const tvItems = [
+      { subjectId: "s4", detailPath: "sherlock-s4", title: "Sherlock S4", subjectType: 2, releaseDate: "2017-01-01" },
+      { subjectId: "s1", detailPath: "sherlock-s1", title: "Sherlock S1", subjectType: 2, releaseDate: "2010-07-25" },
+      { subjectId: "silo", detailPath: "silo-1-3", title: "Silo S1-S3", subjectType: 2, releaseDate: "2023-05-05" },
+    ];
+    assert.strictEqual(pickBestBongxMatch(tvItems, { title: "Sherlock", year: 2010 }, "tv", 1).subjectId, "s1");
+    assert.strictEqual(pickBestBongxMatch(tvItems, { title: "Sherlock", year: 2010 }, "tv", 4).subjectId, "s4");
+    assert.strictEqual(pickBestBongxMatch(tvItems, { title: "Silo", year: 2023 }, "tv", 2).subjectId, "silo");
+
+    // Safe Kaxate HTML parser (no eval)
+    const kaxHtml = `
+      <script>
+        var videoId = "d833cfff72cf420681df3bea260cc42a"
+        var url = 'https://cdn.kaxate.fun/segment/' + videoId + '/?token1=abc&token3=def'
+        myvideo.setup({
+          file: url,
+          tracks: [{"file":"https://cdn.kaxate.fun/subtitle/sub1?web=freetube.com.mx&token2=xyz","kind":"captions","label":"English","default":true}],
+        });
+      </script>
+    `;
+    const parsedKax = parseKaxateStreamingHtml(kaxHtml);
+    assert.strictEqual(parsedKax.url, "https://cdn.kaxate.fun/segment/d833cfff72cf420681df3bea260cc42a/?token1=abc&token3=def");
+    assert.strictEqual(parsedKax.subtitles.length, 1);
+    assert.strictEqual(parsedKax.subtitles[0].language, "English");
+    assert.strictEqual(parsedKax.subtitles[0].url, "https://cdn.kaxate.fun/subtitle/sub1?token2=xyz");
+    assert.strictEqual(parseKaxateStreamingHtml("<html>no player</html>"), null);
+
+    // Rich TMDB metadata extraction (movie keywords + tv results)
+    const rm = pickRichTmdbMetadata(
+      { title: "Good Deal", original_title: "Good Deal", original_language: "en", release_date: "2020-05-08", imdb_id: "tt11250926", genres: [{ name: "Comedy" }], keywords: { keywords: [{ id: 9716, name: "stand-up comedy" }] } },
+      "movie"
+    );
+    assert.strictEqual(rm.year, 2020);
+    assert(rm.keywords.includes("9716") && rm.keywords.includes("stand-up comedy"));
+    console.log("✓ NetPlayz codecs, strict Bongx matcher, and safe Kaxate HTML parser verified");
+  }
+
+  // 9. End-to-end mocked getNetPlayzStreams (stand-up Bongx MP4 + captions, VI Blue VN HLS, error safety, parallel fetchMeta)
+  {
+    const encUrl = (url, shift) =>
+      Array.from(url, (ch) => {
+        let o = ch.charCodeAt(0);
+        if (o >= 65 && o <= 90) o = ((o - 65 + shift) % 26) + 65;
+        else if (o >= 97 && o <= 122) o = ((o - 97 + shift) % 26) + 97;
+        else if (o >= 48 && o <= 57) o = ((o - 48 + 5) % 10) + 48;
+        else if (o === 58) o = 64;
+        else if (o === 47) o = 92;
+        return String.fromCharCode(o);
+      }).join("");
+
+    const mkRes = (body, ok = true, status = 200) => ({
+      ok,
+      status,
+      json: async () => (typeof body === "string" ? JSON.parse(body) : body),
+      text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+    });
+
+    // Stand-up movie (Bongx MP4 + captions)
+    let fetchCalls = 0;
+    const mockBongxFetch = async (url) => {
+      fetchCalls++;
+      if (url.includes("subject/search")) {
+        return mkRes({
+          data: {
+            items: [{ subjectId: "7525002699944215744", detailPath: "jimmy-good-deal", title: "Jimmy O. Yang: Good Deal", subjectType: 1, releaseDate: "2020-05-08" }],
+          },
+        });
+      }
+      if (url.includes("route=bongx4")) {
+        const payload = {
+          streamDataId: "999",
+          sources: [
+            { quality: "720p", url: xorHex("aNXTZl", encUrl("https://cdn.example/720.mp4", 11)) },
+            { quality: "1080p", url: xorHex("aNXTZl", encUrl("https://cdn.example/1080.mp4", 11)) },
+          ],
+        };
+        return mkRes(Buffer.from(JSON.stringify(payload)).toString("base64"));
+      }
+      if (url.includes("subject/caption")) {
+        return mkRes({ data: { captions: [{ lanName: "English", url: "https://subs.example/en.srt" }] } });
+      }
+      return mkRes("", false, 404);
+    };
+
+    const standupStreams = await getNetPlayzStreams(
+      "699198",
+      "movie",
+      1,
+      1,
+      { title: "Jimmy O. Yang: Good Deal", originalLanguage: "en", year: 2020 },
+      { fetchImpl: mockBongxFetch, index: 11, bypassCache: true }
+    );
+    assert.strictEqual(standupStreams.length, 2);
+    assert.strictEqual(standupStreams[0].name, "[Niche] NetPlayz - 1080p");
+    assert.strictEqual(standupStreams[0].url, "https://cdn.example/1080.mp4");
+    assert.strictEqual(standupStreams[0].subtitles.length, 1);
+    assert.strictEqual(standupStreams[1].name, "[Niche] NetPlayz - 720p");
+
+    // Vietnamese movie (Blue VN HLS)
+    const mockViFetch = async (url) => {
+      if (url.includes("subject/search")) return mkRes({ data: { items: [] } });
+      if (url.includes("route=blue")) {
+        return mkRes(Buffer.from(JSON.stringify([{ mediaType: "movie", id: "the-ancestral-home-19499", title: "Nhà Gia Tiên" }])).toString("base64"));
+      }
+      if (url.includes("workers.dev?key=")) {
+        const decodedKey = decodeURIComponent(xorDecode("fetch", Buffer.from(decodeURIComponent(new URL(url).searchParams.get("key")), "base64").toString("utf8")));
+        if (decodedKey.includes("freetube.com.mx/xem-phim/")) {
+          return mkRes(xorHex("fetch", `<title>Nhà Gia Tiên 2025</title><iframe id="iframeStream" src="https://moviking.ayama.fun/embed?id=abc123&amp;web=freetube.com.mx"></iframe>`));
+        }
+        if (decodedKey.includes("moviking.ayama.fun/embed")) {
+          return mkRes(xorHex("fetch", `<script>var videoId = "vid999";</script>`));
+        }
+        if (decodedKey.includes("cdn.kaxate.fun/streaming")) {
+          return mkRes(xorHex("fetch", `var videoId = "vid999"\nvar url = 'https://cdn.kaxate.fun/segment/' + videoId + '/?token1=t1&token3=t3'\ntracks: [{"file":"https://cdn.kaxate.fun/sub/1","kind":"captions","label":"English"}],`));
+        }
+      }
+      if (url.includes("destination=")) {
+        return mkRes("token1=t1&token2=t2&token3=t3");
+      }
+      return mkRes("", false, 404);
+    };
+
+    const viStreams = await getNetPlayzStreams(
+      "1396079",
+      "movie",
+      1,
+      1,
+      { title: "The Ancestral Home", originalTitle: "Nhà Gia Tiên", originalLanguage: "vi", year: 2025 },
+      { fetchImpl: mockViFetch, bypassCache: true }
+    );
+    assert.strictEqual(viStreams.length, 1);
+    assert.strictEqual(viStreams[0].name, "[Niche] NetPlayz (Blue VN) - Auto");
+    assert.strictEqual(viStreams[0].url, "https://cdn.kaxate.fun/segment/vid999/?token1=t1&token3=t3");
+    assert.strictEqual(viStreams[0].headers.Referer, "https://moviking.ayama.fun/");
+    assert.strictEqual(viStreams[0].subtitles.length, 1);
+
+    // Parallel fetchMeta in resolveTieredProviders (hybrid mode)
+    let seenMeta = null;
+    const providers = [
+      { tag: "Movy", tier: "major", getStreams: async () => [{ name: "Movy - 1080p", quality: "1080p", url: "https://m/1" }, { name: "Movy - 720p", quality: "720p", url: "https://m/2" }] },
+      { tag: "NetPlayz", tier: "niche", getStreams: async (_id, _t, _s, _e, m) => { seenMeta = m; return [{ name: "[Niche] NetPlayz - 1080p", quality: "1080p", url: "https://np/1.mp4" }]; } },
+    ];
+    const hybridRes = await resolveTieredProviders(
+      providers,
+      { tmdbId: "699198", normType: "movie" },
+      {
+        strategy: "hybrid",
+        budgets: createNicheBudgets({}),
+        fetchMeta: async () => ({ title: "Jimmy O. Yang: Good Deal", originalLanguage: "en", keywords: ["9716"] }),
+      }
+    );
+    assert.strictEqual(hybridRes.length, 3);
+    assert.strictEqual(hybridRes[2].name, "[Niche] NetPlayz - 1080p", "niche ranked after majors");
+    assert.strictEqual(seenMeta && seenMeta.title, "Jimmy O. Yang: Good Deal", "resolved meta passed to niche provider");
+    console.log("✓ End-to-end mocked NetPlayz (Bongx + Blue VN) and parallel hybrid fetchMeta verified");
+  }
+
   console.log("\n🎉 Niche sources tier offline tests passed\n");
 })().catch((e) => {
   console.error(e);

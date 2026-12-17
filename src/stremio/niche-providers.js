@@ -5,29 +5,40 @@
  * Nuvio plugin bundles until direct stream resolvers are finalized and approved.
  *
  * Captured JS-bundle & watch-page architecture (2026-12-18):
- *   - sweetfox.st : TMDB-keyed SPA (#watch/{type}/{tmdbId}?s=&e=, /data/uhd.json, /tmdb/...).
- *                   kino.js delegates playback to third-party embed iframes (player.vidqueen.st ->
- *                   q.vidgold.vip + Turnstile, player.cinezo.live, vidora.ac, vidlink.pro, etc.).
- *   - netplayz.icu: Next.js app; Cloudflare-blocked on headless browsers, loads HTTP 200 on
- *                   residential headed Chromium.
- *   - racz.to     : DROPPED — Next.js chunks + live checks confirmed it calls the exact same 18
- *                   api.wecollege.net servers and subtitles.vidy.st stack as Movy (duplicating it
- *                   would double rate-limit risk for identical stream URLs).
+ *   - netplayz.icu: LIVE pure-HTTP extractor (src/stremio/netplayz-client.js) covering:
+ *                   (1) Bongx (h5-api.aoneroom.com + hub.netplayz.top?route=bongx4) -> direct MP4
+ *                       streams up to 4K/1080p + captions (movies, TV, stand-up specials).
+ *                   (2) Blue VN (hub.netplayz.top?route=blue -> freetube.com.mx -> moviking ->
+ *                       cdn.kaxate.fun) -> direct HLS + subtitles for Vietnamese titles.
+ *   - sweetfox.st : SAFE NO-OP STUB — live 2026-12-18 audit of kino.js confirmed sweetfox.st hosts
+ *                   no media directly; every upstream server is either Cloudflare Turnstile-gated
+ *                   (VidQueen/VidGold/VidMario -> q.vidgold.vip), explicitly refuses third-party
+ *                   API use with HTTP 403 + PoW (Vidora -> hls.lol), binary-VM obfuscated (VidUp),
+ *                   Cloudflare 403-blocked (Cinezo/VidCine), or duplicates Major 7Movies
+ *                   (VidRift, VidLink). Kept as a safe stub; never bypasses challenges or 403s.
+ *   - racz.to     : DROPPED — shares Movy's exact 18 api.wecollege.net servers and subtitles.vidy.st.
  *
  * Each adapter formats resolved streams with `[Niche] <Source> - <quality>` naming and ExoPlayer
  * behaviorHints.proxyHeaders.request, and safely returns [] when no direct stream resolver is
- * configured (never fabricates streams, never bypasses challenges).
+ * available (never fabricates streams, never bypasses challenges).
  */
+
+const {
+  fetchNicheMetadata,
+  getNetPlayzStreams: fetchNetPlayzStreamsRaw,
+} = require("./netplayz-client");
 
 const MEDIA_UA = "okhttp/4.12.0";
 
 function formatNicheStream(sourceTag, raw, origin) {
   if (!raw || typeof raw.url !== "string" || !/^https?:\/\//i.test(raw.url)) return null;
   const quality = String(raw.quality || "Auto");
-  const headers = Object.assign(
-    { "User-Agent": MEDIA_UA, Referer: origin + "/", Origin: origin },
-    raw.headers || {}
-  );
+  const baseHeaders = { "User-Agent": MEDIA_UA };
+  if (origin && !raw.omitOriginHeaders) {
+    baseHeaders.Referer = origin + "/";
+    baseHeaders.Origin = origin;
+  }
+  const headers = Object.assign(baseHeaders, raw.headers || {});
   const label = raw.embedHost ? `${sourceTag} (${raw.embedHost})` : sourceTag;
   return {
     name: `[Niche] ${label} - ${quality}`,
@@ -59,17 +70,29 @@ function parseSweetFoxUhdIndex(json) {
   return { movies: toSet(json.movies), tv: toSet(json.tv) };
 }
 
+/**
+ * SweetFox remains a safe no-op stub: all servers in kino.js are Turnstile-gated,
+ * HTTP 403-refused, binary-VM obfuscated, or duplicates of Major 7Movies.
+ */
 async function getSweetFoxStreams() {
   return [];
 }
 
-async function getNetPlayzStreams() {
-  return [];
+async function getNetPlayzStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
+  return fetchNetPlayzStreamsRaw(
+    tmdbId,
+    mediaType,
+    season,
+    episode,
+    meta,
+    Object.assign({ formatStream: formatNicheStream }, opts || {})
+  );
 }
 
 module.exports = {
   formatNicheStream,
   parseSweetFoxUhdIndex,
+  fetchNicheMetadata,
   getSweetFoxStreams,
   getNetPlayzStreams,
 };
