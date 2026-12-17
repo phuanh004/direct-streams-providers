@@ -19,7 +19,6 @@ const { getStreams: getMovyStreams, fetchSubtitles: fetchMovySubtitles } = requi
 const { getStreamResult: getFlyStreamResult } = require("../flystream/index");
 const {
   getSweetFoxStreams,
-  getRaczStreams,
   getNetPlayzStreams,
 } = require("./niche-providers");
 const {
@@ -164,7 +163,7 @@ const MANIFEST = {
   },
 };
 
-// Output order: Major tier first (Movy, 7Movies, FlyStream), then Niche tier (SweetFox, Racz,
+// Output order: Major tier first (Movy, 7Movies, FlyStream), then Niche tier (SweetFox,
 // NetPlayz) only under the active NICHE_STRATEGY, with VidQueen rows ranked last of all.
 const PROVIDERS = [
   { tag: "Movy", tier: "major", getStreams: getMovyStreams },
@@ -179,7 +178,6 @@ const PROVIDERS = [
     },
   },
   { tag: "SweetFox", tier: "niche", getStreams: getSweetFoxStreams },
-  { tag: "Racz", tier: "niche", getStreams: getRaczStreams },
   { tag: "NetPlayz", tier: "niche", getStreams: getNetPlayzStreams },
 ];
 
