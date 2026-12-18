@@ -32,6 +32,7 @@ const {
 } = require("./niche-tier");
 const { CORS_HEADERS } = require("./http-constants");
 const { handleSubtitleProxy } = require("./subtitle-proxy");
+const { subtitleHeadersFor } = require("./subtitle-host-headers");
 const { companionAllowed } = require("./client-address-private-network-check");
 const {
   VARIANT_PATH,
@@ -232,13 +233,17 @@ function parseIdParams(rawId) {
 }
 
 /**
- * Wraps subtitle URL into an ExoPlayer-compatible .srt route if needed
+ * Player-facing subtitle URL. Goes through the subtitle proxy when the file has no .srt/.vtt
+ * extension (ExoPlayer needs one to pick a parser) or when its host needs request headers a
+ * player will not send (subtitle-host-headers.js); otherwise the upstream URL is used as is.
  */
 function formatSubtitleUrl(url, baseUrl) {
   if (!url) return "";
   if (!baseUrl) return url;
-  if (url.includes(".srt") || url.includes(".vtt")) return url;
-  return `${baseUrl}/subtitles/file.srt?url=${encodeURIComponent(url)}`;
+  const needsHeaders = subtitleHeadersFor(url) !== null;
+  if (!needsHeaders && (url.includes(".srt") || url.includes(".vtt"))) return url;
+  const file = needsHeaders && /\.vtt(?:[?#]|$)/i.test(url) ? "file.vtt" : "file.srt";
+  return `${baseUrl}/subtitles/${file}?url=${encodeURIComponent(url)}`;
 }
 
 // Maps provider subtitle tracks to Stremio subtitle objects (ISO 639-2 + .srt bridge)
@@ -683,4 +688,5 @@ module.exports = {
   route,
   handleStreams,
   handleSubtitles,
+  formatSubtitleUrl,
 };

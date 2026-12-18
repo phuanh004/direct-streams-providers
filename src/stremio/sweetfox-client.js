@@ -169,6 +169,7 @@ function resetSweetFoxState() {
 
 module.exports = {
   SWEETFOX_ORIGIN,
+  PUNKFLIX_REFERER_ORIGIN,
   parseQualityFromResolution,
   mapPunkflixStream,
   getSweetFoxStreams,

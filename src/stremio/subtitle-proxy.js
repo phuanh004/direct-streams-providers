@@ -1,6 +1,8 @@
 /**
- * Subtitle proxy: serves upstream subtitle files as application/x-subrip with an .srt path,
- * which ExoPlayer needs to pick a parser.
+ * Subtitle proxy: serves upstream subtitle files with a MIME type ExoPlayer can pick a parser from:
+ * text/vtt for a body that starts with "WEBVTT", application/x-subrip otherwise. Hosts listed in
+ * subtitle-host-headers.js get their fixed request headers (e.g. Origin/Referer); those requests
+ * refuse redirects so the headers never travel to another host.
  *
  * Fixes vs the inline version in router.js:
  *   - the 6 s timeout now covers reading the body too (it was cleared before res.text());
@@ -12,6 +14,7 @@
 
 const { CORS_HEADERS } = require("./http-constants");
 const { isPrivateAddress } = require("./client-address-private-network-check");
+const { subtitleHeadersFor } = require("./subtitle-host-headers");
 
 const MAX_SUB_CACHE = 100;
 const MAX_SUB_BYTES = 2 * 1024 * 1024;
@@ -23,6 +26,19 @@ const SRT_HEADERS = {
   "Content-Disposition": 'inline; filename="subtitle.srt"',
   "Access-Control-Allow-Origin": "*",
 };
+
+const VTT_HEADERS = {
+  "Content-Type": "text/vtt; charset=utf-8",
+  "Content-Disposition": 'inline; filename="subtitle.vtt"',
+  "Access-Control-Allow-Origin": "*",
+};
+
+// WebVTT files must start with "WEBVTT" (optionally after a UTF-8 BOM). O(1).
+const WEBVTT_SIGNATURE_RE = /^\uFEFF?WEBVTT(?:[ \t\r\n]|$)/;
+
+function headersForBody(text) {
+  return WEBVTT_SIGNATURE_RE.test(text) ? VTT_HEADERS : SRT_HEADERS;
+}
 
 function jsonError(status, message) {
   return { status: status, headers: CORS_HEADERS, body: JSON.stringify({ error: message }) };
@@ -106,15 +122,18 @@ async function handleSubtitleProxy(targetUrl) {
   if (isDisallowedSubtitleHost(targetUrl)) return jsonError(400, "Subtitle target host is not allowed");
 
   const cached = cacheGet(targetUrl);
-  if (cached !== undefined) return { status: 200, headers: SRT_HEADERS, body: cached };
+  if (cached !== undefined) return { status: 200, headers: headersForBody(cached), body: cached };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(targetUrl, {
+    const hostHeaders = subtitleHeadersFor(targetUrl);
+    const init = {
       signal: controller.signal,
-      headers: { "User-Agent": "okhttp/4.12.0" },
-    });
+      headers: Object.assign({ "User-Agent": "okhttp/4.12.0" }, hostHeaders || {}),
+    };
+    if (hostHeaders) init.redirect = "error";
+    const res = await fetch(targetUrl, init);
     if (!res.ok) {
       if (res.body && typeof res.body.cancel === "function") await res.body.cancel().catch(() => {});
       return jsonError(res.status, `Subtitle fetch failed (${res.status})`);
@@ -129,7 +148,7 @@ async function handleSubtitleProxy(targetUrl) {
     if (text === null) return jsonError(413, "Subtitle file too large");
 
     cacheSet(targetUrl, text);
-    return { status: 200, headers: SRT_HEADERS, body: text };
+    return { status: 200, headers: headersForBody(text), body: text };
   } catch (e) {
     return jsonError(502, "Subtitle proxy upstream error");
   } finally {
@@ -137,4 +156,4 @@ async function handleSubtitleProxy(targetUrl) {
   }
 }
 
-module.exports = { handleSubtitleProxy, MAX_SUB_BYTES };
+module.exports = { handleSubtitleProxy, MAX_SUB_BYTES, headersForBody };

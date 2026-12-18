@@ -52,6 +52,11 @@ Niche providers live under `src/stremio/` (server/Workers only, not Nuvio client
   - SweetFox caches a 403 for 10 min and a 404 for 5 min and never retries them. A Punkflix `429` pauses every SweetFox lookup for max(10 min, `Retry-After`) and is logged once.
   - NetPlayz caches a metadata error for 30 s and a genuine miss for 5 min.
   - Log text lives in `src/stremio/niche-log-messages.js`.
+- **SweetFox subtitles:**
+  - **Why they go through the proxy:** Punkflix's `.vtt` files return 403 without its player's `Origin`/`Referer`, and players don't send a stream's headers when they fetch its subtitles. So the router points them at `/subtitles/file.vtt?url=...`.
+  - **Which hosts get headers:** the subtitle proxy adds fixed headers only for hosts listed in `src/stremio/subtitle-host-headers.js`. It matches the exact host, over https, for `.vtt`/`.srt` paths only. Requests that carry those headers refuse redirects, and nothing in a client request can change the headers.
+  - **Content type:** the proxy serves bodies that start with `WEBVTT` as `text/vtt` and everything else as SRT.
+  - **When there are none:** Punkflix often has no subtitles for TV episodes. The add-on's `/subtitles` route still serves Movy's tracks for the player's menu.
 - **Health:** the LAN-only `/companion/health` reports `niche: { strategy, budgets }` alongside the FlyStream state.
 
 ## ✨ Features & Engineering Optimizations
@@ -195,7 +200,7 @@ npm run test:offline
 npm test
 ```
 
-`test:offline` runs all 16 offline Node suites plus the Python unit tests for `scripts/netlog_probe.py` (`python3 -m unittest discover -s scripts -p "test_*.py"`; no browser needed). The Node suites are `test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, `test-niche-tier-offline.js`, `test-flystream-expansion-politeness-offline.js`, `test-upstream-rate-limit-offline.js`, and `test-niche-politeness-offline.js`.
+`test:offline` runs all 17 offline Node suites plus the Python unit tests for `scripts/netlog_probe.py` (`python3 -m unittest discover -s scripts -p "test_*.py"`; no browser needed). The Node suites are `test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, `test-niche-tier-offline.js`, `test-flystream-expansion-politeness-offline.js`, `test-upstream-rate-limit-offline.js`, `test-niche-politeness-offline.js`, and `test-subtitle-host-headers-offline.js`.
 
 ### Network Inspection (`scripts/netlog_probe.py`)
 Use this to find a site's JSON API before writing an adapter. It records one page load in Patchright: HTML documents, XHR/fetch, GraphQL, WebSocket frames, media and subtitle requests, failed requests, child frames, an optional HAR, and a screenshot.
