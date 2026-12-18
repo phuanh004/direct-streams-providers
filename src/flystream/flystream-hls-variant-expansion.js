@@ -13,7 +13,7 @@
  * Time O(m) per master of m bytes (one regex pass), space O(v) for v variants.
  */
 
-const { withTimeout } = require("../shared/provider-utils");
+const { withTimeout, qualityFromResolution } = require("../shared/provider-utils");
 const { UpstreamCooldown, makeConcurrencyLimiter } = require("../shared/upstream-rate-limit");
 const { FLYSTREAM_LOG } = require("./flystream-log-messages");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
@@ -64,16 +64,6 @@ function hashMediaTimeline(text) {
   }
   if (count === 0) return null;
   return count + ":" + (h1 >>> 0).toString(16) + ":" + (h2 >>> 0).toString(16);
-}
-
-// Quality class from a variant's resolution. Widescreen encodes keep the width of their class but
-// a shorter height (1920x800 is a 1080p encode), so the larger of the width and height classes wins.
-function qualityFromResolution(width, height) {
-  const byHeight = (h) => (h >= 2000 ? 2160 : h >= 1300 ? 1440 : h >= 1000 ? 1080 : h >= 700 ? 720 : h >= 460 ? 480 : h ? 360 : 0);
-  const byWidth = (w) => (w >= 3200 ? 2160 : w >= 2400 ? 1440 : w >= 1700 ? 1080 : w >= 1100 ? 720 : w >= 800 ? 480 : w ? 360 : 0);
-  const p = Math.max(byHeight(height || 0), byWidth(width || 0));
-  if (!p) return null;
-  return p === 2160 ? "4K" : p + "p";
 }
 
 // "FlyStream S1 - 2160p" -> "FlyStream S1"
