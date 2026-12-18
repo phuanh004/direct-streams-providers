@@ -1,17 +1,16 @@
 /**
- * Live pure-HTTP SweetFox niche adapter backed by Punkflix (#12 / #1045).
+ * SweetFox niche adapter over the Punkflix JSON API (`punkflix.net/{movie,tv}/...json`): one
+ * request per title returns one HLS master (fMP4/CMAF, up to 4K) plus VTT subtitles. Pure HTTP;
+ * the Turnstile-gated players (q.vidgold.vip, Vidora, VidUp, Cinezo/VidCine) are never called.
  *
- * Scope & safety (verified via live netlog/HAR 2026-12-18):
- *   - q.vidgold.vip (VidQueen/VidGold/VidMario) returns empty payloads without a
- *     Turnstile-backed browser session -> NEVER called here.
- *   - punkflix.net/{movie,tv}/...json is a separate, non-Turnstile pure-HTTP JSON API
- *     returning fMP4/CMAF HLS v7 masters (up to 4K 3840x1600) + VTT subtitles.
- *   - HTTP 403/404 responses fail fast and are cached without retrying; transient
- *     errors/timeouts are cached briefly (30s) and logged concisely.
- *   - ZERO eval(), ZERO browser, ZERO challenge/CAPTCHA bypass.
+ * Upstream politeness: concurrent identical lookups share one request; 403 and 404 are cached and
+ * never retried; a 429 pauses every Punkflix lookup for max(10 min, Retry-After); the deadline
+ * covers the headers and the JSON body.
  */
 
-const { TtlCache } = require("../shared/provider-utils");
+const { TtlCache, fetchWithDeadline, makeSingleFlight, qualityFromResolution } = require("../shared/provider-utils");
+const { UpstreamCooldown } = require("../shared/upstream-rate-limit");
+const { SWEETFOX_LOG } = require("./niche-log-messages");
 
 const SWEETFOX_ORIGIN = "https://sweetfox.st";
 const PUNKFLIX_BASE = "https://punkflix.net";
@@ -27,31 +26,18 @@ const ERR_TTL_MS = 30 * 1000;
 const REQUEST_TIMEOUT_MS = 4000;
 
 const streamCache = new TtlCache(200, HIT_TTL_MS);
+const singleFlight = makeSingleFlight();
+const punkflixCooldown = new UpstreamCooldown({ name: "Punkflix", floorMs: 10 * 60 * 1000 });
 
+// "3840x1600" -> "4K" via the shared quality classes; "Auto" when the resolution is missing.
 function parseQualityFromResolution(qualityObj) {
   const res = qualityObj && typeof qualityObj.resolution === "string" ? qualityObj.resolution : "";
   const m = /(\d{3,4})\s*x\s*(\d{3,4})/i.exec(res);
   if (!m) return "Auto";
-  const w = parseInt(m[1], 10);
-  const h = parseInt(m[2], 10);
-  if (w >= 3200 || h >= 1800) return "4K";
-  if (w >= 1800 || h >= 900) return "1080p";
-  if (w >= 1200 || h >= 650) return "720p";
-  if (w >= 800 || h >= 440) return "480p";
-  return h ? `${h}p` : "Auto";
+  return qualityFromResolution(parseInt(m[1], 10), parseInt(m[2], 10)) || "Auto";
 }
 
-async function fetchTimed(url, init, timeoutMs, fetchImpl) {
-  const fn = fetchImpl || fetch;
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  try {
-    return await fn(url, Object.assign({}, init || {}, controller ? { signal: controller.signal } : {}));
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
+// Pure: Punkflix JSON -> raw stream (prefers `stream.hls`, falls back to `stream.original`).
 function mapPunkflixStream(data, normType, season, episode) {
   if (!data || typeof data !== "object") return null;
   const streamObj = data.stream && typeof data.stream === "object" ? data.stream : {};
@@ -88,27 +74,17 @@ function mapPunkflixStream(data, normType, season, episode) {
   };
 }
 
-async function getSweetFoxStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, _meta = null, opts = {}) {
-  if (!tmdbId) return [];
-  const cleanId = String(tmdbId).trim();
-  if (!cleanId) return [];
-  const normType = mediaType === "series" || mediaType === "tv" ? "tv" : "movie";
-  const s = normType === "tv" ? Math.max(1, parseInt(season, 10) || 1) : null;
-  const e = normType === "tv" ? Math.max(1, parseInt(episode, 10) || 1) : null;
-  const cacheKey = `${normType}:${cleanId}:${s}:${e}`;
+function punkflixEndpoint(normType, id, s, e) {
+  return normType === "tv"
+    ? `${PUNKFLIX_BASE}/tv/${encodeURIComponent(id)}/${s}/${e}.json`
+    : `${PUNKFLIX_BASE}/movie/${encodeURIComponent(id)}.json`;
+}
 
-  if (!opts.bypassCache) {
-    const cached = streamCache.get(cacheKey);
-    if (cached) return cached;
-  }
-
-  const endpoint =
-    normType === "tv"
-      ? `${PUNKFLIX_BASE}/tv/${encodeURIComponent(cleanId)}/${s}/${e}.json`
-      : `${PUNKFLIX_BASE}/movie/${encodeURIComponent(cleanId)}.json`;
-
+// One upstream lookup. Returns { streams, ttl }; ttl null means "do not cache".
+async function lookupPunkflix(cacheKey, endpoint, normType, s, e, opts) {
+  if (punkflixCooldown.isActive()) return { streams: [], ttl: null };
   try {
-    const res = await fetchTimed(
+    const res = await fetchWithDeadline(
       endpoint,
       {
         headers: {
@@ -119,51 +95,76 @@ async function getSweetFoxStreams(tmdbId, mediaType = "movie", season = 1, episo
         },
       },
       opts.timeoutMs || REQUEST_TIMEOUT_MS,
-      opts.fetchImpl
+      opts.fetchImpl,
+      "Punkflix"
     );
 
     if (!res) {
-      if (!opts.bypassCache) streamCache.set(cacheKey, [], ERR_TTL_MS);
-      console.warn(`[SweetFox] Punkflix empty response for ${cacheKey}`);
-      return [];
+      console.warn(SWEETFOX_LOG.emptyResponse(cacheKey));
+      return { streams: [], ttl: ERR_TTL_MS };
     }
-    if (res.status === 404) {
-      if (!opts.bypassCache) streamCache.set(cacheKey, [], MISS_TTL_MS);
-      return [];
-    }
+    if (res.status === 404) return { streams: [], ttl: MISS_TTL_MS };
     if (res.status === 403) {
-      if (!opts.bypassCache) streamCache.set(cacheKey, [], FORBIDDEN_TTL_MS);
-      console.warn(`[SweetFox] Punkflix HTTP 403 (fail-fast, no retry) for ${cacheKey}`);
-      return [];
+      console.warn(SWEETFOX_LOG.forbidden(cacheKey));
+      return { streams: [], ttl: FORBIDDEN_TTL_MS };
+    }
+    const wasCooling = punkflixCooldown.isActive();
+    if (punkflixCooldown.observe(res)) {
+      if (!wasCooling) {
+        const retryAfter = res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
+        console.warn(SWEETFOX_LOG.rateLimited(retryAfter, punkflixCooldown.remainingMs()));
+      }
+      return { streams: [], ttl: null };
     }
     if (!res.ok) {
-      if (!opts.bypassCache) streamCache.set(cacheKey, [], ERR_TTL_MS);
-      console.warn(`[SweetFox] Punkflix HTTP ${res.status} for ${cacheKey}`);
-      return [];
+      console.warn(SWEETFOX_LOG.httpError(res.status, cacheKey));
+      return { streams: [], ttl: ERR_TTL_MS };
     }
 
-    const data = await res.json();
-    const raw = mapPunkflixStream(data, normType, s, e);
-    if (!raw) {
-      if (!opts.bypassCache) streamCache.set(cacheKey, [], MISS_TTL_MS);
-      return [];
-    }
+    const raw = mapPunkflixStream(await res.json(), normType, s, e);
+    if (!raw) return { streams: [], ttl: MISS_TTL_MS };
 
     const fmt = opts.formatStream;
     const formatted = typeof fmt === "function" ? fmt("SweetFox", raw, SWEETFOX_ORIGIN) : raw;
-    const out = formatted ? [formatted] : [];
-    if (!opts.bypassCache) {
-      streamCache.set(cacheKey, out, out.length ? HIT_TTL_MS : MISS_TTL_MS);
-    }
-    if (out.length) {
-      console.log(`[SweetFox] ${out.length} stream(s) for ${cacheKey} (${raw.quality})`);
-    }
-    return out;
+    const streams = formatted ? [formatted] : [];
+    if (streams.length) console.log(SWEETFOX_LOG.streamsFound(streams.length, cacheKey, raw.quality));
+    return { streams, ttl: streams.length ? HIT_TTL_MS : MISS_TTL_MS };
   } catch (err) {
-    if (!opts.bypassCache) streamCache.set(cacheKey, [], ERR_TTL_MS);
-    console.warn(`[SweetFox] Punkflix lookup failed for ${cacheKey}: ${err && err.message ? err.message : err}`);
-    return [];
+    console.warn(SWEETFOX_LOG.lookupFailed(cacheKey, err));
+    return { streams: [], ttl: ERR_TTL_MS };
   }
+}
+
+/**
+ * @returns {Promise<Array>} at most one formatted row; [] on miss, error, cooldown or bad id.
+ * opts: { fetchImpl, timeoutMs, formatStream, bypassCache } (bypassCache also skips sharing).
+ */
+async function getSweetFoxStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, _meta = null, opts = {}) {
+  if (!tmdbId) return [];
+  const cleanId = String(tmdbId).trim();
+  if (!cleanId) return [];
+  const o = opts || {};
+  const normType = mediaType === "series" || mediaType === "tv" ? "tv" : "movie";
+  const s = normType === "tv" ? Math.max(1, parseInt(season, 10) || 1) : null;
+  const e = normType === "tv" ? Math.max(1, parseInt(episode, 10) || 1) : null;
+  const cacheKey = `${normType}:${cleanId}:${s}:${e}`;
+  const endpoint = punkflixEndpoint(normType, cleanId, s, e);
+
+  if (o.bypassCache) return (await lookupPunkflix(cacheKey, endpoint, normType, s, e, o)).streams;
+
+  const cached = streamCache.get(cacheKey);
+  if (cached) return cached;
+  return singleFlight(cacheKey, async () => {
+    const { streams, ttl } = await lookupPunkflix(cacheKey, endpoint, normType, s, e, o);
+    if (ttl !== null) streamCache.set(cacheKey, streams, ttl);
+    return streams;
+  });
+}
+
+// Clears cache and cooldown (tests).
+function resetSweetFoxState() {
+  streamCache.deleteWhere(() => true);
+  punkflixCooldown.reset();
 }
 
 module.exports = {
@@ -171,4 +172,6 @@ module.exports = {
   parseQualityFromResolution,
   mapPunkflixStream,
   getSweetFoxStreams,
+  isPunkflixRateLimited: () => punkflixCooldown.isActive(),
+  resetSweetFoxState,
 };

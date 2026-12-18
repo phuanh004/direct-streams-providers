@@ -1,5 +1,5 @@
 /**
- * Live pure-HTTP NetPlayz extractor for the niche tier (#12 / #1045).
+ * Pure-HTTP NetPlayz extractor for the niche tier.
  *
  * Implements two non-Turnstile, browser-free backends extracted from netplayz.icu:
  *   1. Bongx (h5-api.aoneroom.com + hub.netplayz.top?route=bongx4): direct MP4 streams
@@ -11,10 +11,12 @@
  * Security / safety notes:
  *   - ZERO eval() / new Function() on remote HTML (uses pure regex + JSON.parse).
  *   - Strict title + year + TV season matching to avoid wrong-title / wrong-season hits.
- *   - Bounded per-step timeouts and TtlCache to keep latency and upstream traffic minimal.
+ *   - Per-step deadlines that cover headers and body (fetchWithDeadline), TtlCache, and one shared
+ *     in-flight lookup per title keep latency and upstream traffic minimal.
  */
 
-const { sortByQuality, TtlCache } = require("../shared/provider-utils");
+const { sortByQuality, TtlCache, fetchWithDeadline, makeSingleFlight } = require("../shared/provider-utils");
+const { NETPLAYZ_LOG } = require("./niche-log-messages");
 
 const TMDB_PROXY = "https://db.wecollege.net/3";
 const NETPLAYZ_ORIGIN = "https://netplayz.icu";
@@ -111,15 +113,9 @@ function parseYear(val) {
   return m ? parseInt(m[1], 10) : undefined;
 }
 
-async function fetchTimed(url, init, timeoutMs, fetchImpl) {
-  const fn = fetchImpl || fetch;
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  try {
-    return await fn(url, Object.assign({}, init || {}, controller ? { signal: controller.signal } : {}));
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+// Deadline covers the headers and the body read (see fetchWithDeadline).
+function fetchTimed(url, init, timeoutMs, fetchImpl) {
+  return fetchWithDeadline(url, init, timeoutMs, fetchImpl, "NetPlayz");
 }
 
 function pickRichTmdbMetadata(data, normType) {
@@ -174,11 +170,11 @@ async function fetchNicheMetadata(tmdbId, normType, opts = {}) {
       meta = pickRichTmdbMetadata(await res.json(), type);
     } else if (res && res.status !== 404) {
       errored = true;
-      console.warn(`[NetPlayz] metadata HTTP ${res.status} for ${key}`);
+      console.warn(NETPLAYZ_LOG.metadataHttp(res.status, key));
     }
   } catch (err) {
     errored = true;
-    console.warn(`[NetPlayz] metadata failed for ${key}: ${err && err.message ? err.message : err}`);
+    console.warn(NETPLAYZ_LOG.metadataFailed(key, err));
   }
   if (!opts.bypassCache) {
     const ttl = meta.title ? META_TTL_MS : errored ? META_ERR_TTL_MS : META_MISS_TTL_MS;
@@ -311,7 +307,7 @@ async function fetchNetPlayzBongx(meta, normType, season, episode, opts = {}) {
   }
 
   if (searchItems === null) {
-    console.warn(`[NetPlayz] Bongx search failed for "${keyword}": ${searchErr || "unknown"}`);
+    console.warn(NETPLAYZ_LOG.bongxSearchFailed(keyword, searchErr));
     return [];
   }
 
@@ -362,7 +358,7 @@ async function fetchNetPlayzBongx(meta, normType, season, episode, opts = {}) {
   }
 
   if (!decoded) {
-    console.warn(`[NetPlayz] Bongx hub failed for "${keyword}" (${match.subjectId}): ${hubErr || "no sources"}`);
+    console.warn(NETPLAYZ_LOG.bongxHubFailed(keyword, match.subjectId, hubErr));
     return [];
   }
 
@@ -541,7 +537,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   }
 
   if (items === null) {
-    console.warn(`[NetPlayz] Blue VN hub failed for "${searchTitle}": ${blueHubErr || "unknown"}`);
+    console.warn(NETPLAYZ_LOG.blueHubFailed(searchTitle, blueHubErr));
     return [];
   }
   if (!items.length) return [];
@@ -559,7 +555,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   let pageUrl = `https://freetube.com.mx/xem-phim/${hit.id}`;
   let pageHtml = await workerProxiedGet(pageUrl, "https://freetube.com.mx", opts);
   if (!pageHtml) {
-    console.warn(`[NetPlayz] Blue VN failed at page fetch for "${searchTitle}" (${hit.id})`);
+    console.warn(NETPLAYZ_LOG.blueStageFailed("page fetch", searchTitle, `(${hit.id})`));
     return [];
   }
 
@@ -575,7 +571,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
     pageUrl = epHit[1].startsWith("http") ? epHit[1] : `https://freetube.com.mx${epHit[1]}`;
     pageHtml = await workerProxiedGet(pageUrl, "https://freetube.com.mx", opts);
     if (!pageHtml) {
-      console.warn(`[NetPlayz] Blue VN failed at episode page fetch for "${searchTitle}" ep ${epNum}`);
+      console.warn(NETPLAYZ_LOG.blueStageFailed("episode page fetch", searchTitle, `ep ${epNum}`));
       return [];
     }
   } else if (meta.year) {
@@ -588,7 +584,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
     /id=["']iframeStream["'][^>]*src=["']([^"']+)["']/i.exec(pageHtml) ||
     /src=["']([^"']+)["'][^>]*id=["']iframeStream["']/i.exec(pageHtml);
   if (!iframeM) {
-    console.warn(`[NetPlayz] Blue VN failed at iframe lookup for "${searchTitle}" (${hit.id})`);
+    console.warn(NETPLAYZ_LOG.blueStageFailed("iframe lookup", searchTitle, `(${hit.id})`));
     return [];
   }
   const embedUrl = iframeM[1].replace(/&amp;/g, "&");
@@ -606,7 +602,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   const vidM = /var\s+videoId\s*=\s*["']([^"']+)["']/.exec(embHtml);
   const videoId = vidM ? vidM[1] : "";
   if (!videoId) {
-    console.warn(`[NetPlayz] Blue VN failed at embed videoId for "${searchTitle}" (${hit.id})`);
+    console.warn(NETPLAYZ_LOG.blueStageFailed("embed videoId", searchTitle, `(${hit.id})`));
     return [];
   }
 
@@ -641,7 +637,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
     }
   }
   if (!tokens || !tokens.includes("token1=")) {
-    console.warn(`[NetPlayz] Blue VN failed at moviking tokens for "${searchTitle}": ${formErr || "empty"}`);
+    console.warn(NETPLAYZ_LOG.blueTokensFailed(searchTitle, formErr));
     return [];
   }
 
@@ -652,7 +648,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   );
   const parsed = parseKaxateStreamingHtml(streamHtml);
   if (!parsed) {
-    console.warn(`[NetPlayz] Blue VN failed at kaxate stream parse for "${searchTitle}" (${hit.id})`);
+    console.warn(NETPLAYZ_LOG.blueStageFailed("kaxate stream parse", searchTitle, `(${hit.id})`));
     return [];
   }
 
@@ -672,7 +668,24 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   ];
 }
 
-async function getNetPlayzStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
+const netplayzFlight = makeSingleFlight();
+
+/**
+ * Concurrent identical lookups (e.g. /stream and /stremio/stream for one title) share one
+ * upstream walk. bypassCache callers always run their own lookup.
+ */
+function getNetPlayzStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
+  const o = opts || {};
+  if (!tmdbId || o.bypassCache) return lookupNetPlayzStreams(tmdbId, mediaType, season, episode, meta, o);
+  const normType = mediaType === "series" || mediaType === "tv" ? "tv" : "movie";
+  const s = normType === "tv" ? Number(season || 1) : null;
+  const e = normType === "tv" ? Number(episode || 1) : null;
+  return netplayzFlight(`${normType}:${tmdbId}:${s}:${e}`, () =>
+    lookupNetPlayzStreams(tmdbId, mediaType, season, episode, meta, o)
+  );
+}
+
+async function lookupNetPlayzStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
   if (!tmdbId) return [];
   const normType = mediaType === "series" || mediaType === "tv" ? "tv" : "movie";
   const s = normType === "tv" ? Number(season || 1) : null;
@@ -712,11 +725,11 @@ async function getNetPlayzStreams(tmdbId, mediaType = "movie", season = 1, episo
       streamCache.set(cacheKey, sorted, sorted.length ? STREAM_TTL_MS : STREAM_MISS_TTL_MS);
     }
     if (sorted.length) {
-      console.log(`[NetPlayz] ${sorted.length} stream(s) for ${cacheKey}`);
+      console.log(NETPLAYZ_LOG.streamsFound(sorted.length, cacheKey));
     }
     return sorted;
   } catch (err) {
-    console.warn(`[NetPlayz] lookup failed for ${cacheKey}:`, err && err.message ? err.message : err);
+    console.warn(NETPLAYZ_LOG.lookupFailed(cacheKey, err));
     return [];
   }
 }

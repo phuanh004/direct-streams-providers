@@ -1,5 +1,5 @@
 /**
- * Niche-tier provider adapters for SweetFox and NetPlayz (#12).
+ * Niche-tier provider adapters for SweetFox and NetPlayz.
  *
  * Kept under src/stremio/ (not src/<name>/index.js) so build.js does not emit unregistered
  * Nuvio plugin bundles until direct stream resolvers are finalized and approved.
@@ -10,12 +10,10 @@
  *                       streams up to 4K/1080p + captions (movies, TV, stand-up specials).
  *                   (2) Blue VN (hub.netplayz.top?route=blue -> freetube.com.mx -> moviking ->
  *                       cdn.kaxate.fun) -> direct HLS + subtitles for Vietnamese titles.
- *   - sweetfox.st : LIVE pure-HTTP adapter (src/stremio/sweetfox-client.js) backed solely by
- *                   the non-Turnstile Punkflix JSON API (punkflix.net/{movie,tv}/...json ->
- *                   fMP4/CMAF HLS v7 up to 4K + VTT subtitles). q.vidgold.vip (VidQueen/VidGold/
- *                   VidMario Turnstile-gated), Vidora (HTTP 403 + PoW), VidUp (binary VM), and
- *                   Cinezo/VidCine (Cloudflare 403) are NEVER called. Fails fast on 403/404 with
- *                   no retries.
+ *   - sweetfox.st : pure-HTTP adapter (src/stremio/sweetfox-client.js) over the Punkflix JSON API
+ *                   (punkflix.net/{movie,tv}/...json -> fMP4/CMAF HLS up to 4K + VTT subtitles).
+ *                   The Turnstile-gated players (q.vidgold.vip, Vidora, VidUp, Cinezo/VidCine) are
+ *                   never called.
  *   - racz.to     : DROPPED — shares Movy's exact 18 api.wecollege.net servers and subtitles.vidy.st.
  *
  * Each adapter formats resolved streams with `[Niche] <Source> - <quality>` naming and ExoPlayer
@@ -74,8 +72,7 @@ function parseSweetFoxUhdIndex(json) {
 }
 
 /**
- * SweetFox pure-HTTP Punkflix adapter: returns direct HLS (up to 4K) + VTT subtitles on hits,
- * fails fast on 403/404 with zero retries, and never touches Turnstile-gated q.vidgold.vip.
+ * SweetFox via Punkflix: at most one formatted HLS row (up to 4K) with VTT subtitles.
  */
 async function getSweetFoxStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
   return fetchSweetFoxStreamsRaw(
