@@ -533,6 +533,114 @@ var require_tmdb_title_metadata = __commonJS({
   }
 });
 
+// src/shared/upstream-rate-limit.js
+var require_upstream_rate_limit = __commonJS({
+  "src/shared/upstream-rate-limit.js"(exports2, module2) {
+    function readHeader(res, name) {
+      return res && res.headers && typeof res.headers.get === "function" ? res.headers.get(name) : null;
+    }
+    function parseRetryAfterMs(value, nowMs) {
+      if (value == null || value === "")
+        return 0;
+      const raw = String(value).trim();
+      if (/^\d+(?:\.\d+)?$/.test(raw))
+        return Math.max(0, Number(raw) * 1e3);
+      const at = Date.parse(raw);
+      if (!isFinite(at))
+        return 0;
+      return Math.max(0, at - (nowMs == null ? Date.now() : nowMs));
+    }
+    var UpstreamCooldown = class {
+      /** @param {{ name?: string, floorMs?: number }} [opts] */
+      constructor(opts) {
+        const o = opts || {};
+        this.name = o.name || "upstream";
+        this.floorMs = o.floorMs == null ? 10 * 60 * 1e3 : o.floorMs;
+        this.until = 0;
+      }
+      now() {
+        return Date.now();
+      }
+      /** Statuses that mean "slow down". Subclasses may add e.g. 492 or 503. */
+      isBackoffStatus(status) {
+        return status === 429;
+      }
+      /** Cooldown for one back-off answer: never shorter than floorMs. */
+      cooldownMsFor(res) {
+        return Math.max(this.floorMs, parseRetryAfterMs(readHeader(res, "retry-after"), this.now()));
+      }
+      isActive() {
+        return this.now() < this.until;
+      }
+      remainingMs() {
+        return Math.max(0, this.until - this.now());
+      }
+      /**
+       * Feed every upstream response through here.
+       * @returns {boolean} true when the response was a back-off answer (cooldown started/extended)
+       */
+      observe(res) {
+        if (!res || !this.isBackoffStatus(res.status))
+          return false;
+        const until = this.now() + this.cooldownMsFor(res);
+        if (until > this.until)
+          this.until = until;
+        return true;
+      }
+      reset() {
+        this.until = 0;
+      }
+    };
+    function makeConcurrencyLimiter(k) {
+      const max = Math.max(1, k | 0);
+      let active = 0;
+      let head = 0;
+      let queue = [];
+      const pump = () => {
+        while (active < max && head < queue.length) {
+          const job = queue[head];
+          queue[head++] = null;
+          if (head === queue.length) {
+            queue = [];
+            head = 0;
+          }
+          active++;
+          Promise.resolve().then(job.fn).then(job.resolve, job.reject).then(() => {
+            active--;
+            pump();
+          });
+        }
+      };
+      return (fn) => new Promise((resolve, reject) => {
+        queue.push({ fn, resolve, reject });
+        pump();
+      });
+    }
+    module2.exports = { parseRetryAfterMs, UpstreamCooldown, makeConcurrencyLimiter };
+  }
+});
+
+// src/flystream/flystream-log-messages.js
+var require_flystream_log_messages = __commonJS({
+  "src/flystream/flystream-log-messages.js"(exports2, module2) {
+    var P = "[FlyStream]";
+    var FLYSTREAM_LOG2 = {
+      browserFallback: (err) => [`${P} challengeBrowser error, falling back to fetch:`, err],
+      endpointGated: (status, url) => [`${P} Endpoint gated (${status}) on ${url}`],
+      apiFailed: (reason, key) => [`${P} API call failed (${reason}) for ${key}`],
+      recoveryRetry: (summary, key) => [`${P} retry after session recovery: ${summary} for ${key}`],
+      lateResultCached: (n, key) => [`${P} late result cached: ${n} stream(s) for ${key}`],
+      streamsFound: (n, key) => [`${P} ${n} stream(s) for ${key}`],
+      lateAutoCached: (n, key) => [`${P} late Auto synthesis cached: ${n} stream(s) for ${key}`],
+      splitSkippedCooldown: (key) => [`${P} playlist split skipped (429 cooldown) for ${key}`],
+      playlistRateLimited: (retryAfter, cooldownMs) => [
+        `${P} playlist fetch got 429 (Retry-After: ${retryAfter == null ? "none" : retryAfter}); no playlist fetches for ${Math.round(cooldownMs / 1e3)}s`
+      ]
+    };
+    module2.exports = { FLYSTREAM_LOG: FLYSTREAM_LOG2 };
+  }
+});
+
 // src/shared/hls-master-playlist-parser.js
 var require_hls_master_playlist_parser = __commonJS({
   "src/shared/hls-master-playlist-parser.js"(exports2, module2) {
@@ -697,6 +805,8 @@ var require_hls_variant_playlist = __commonJS({
 var require_flystream_hls_variant_expansion = __commonJS({
   "src/flystream/flystream-hls-variant-expansion.js"(exports2, module2) {
     var { withTimeout: withTimeout2 } = require_provider_utils();
+    var { UpstreamCooldown, makeConcurrencyLimiter } = require_upstream_rate_limit();
+    var { FLYSTREAM_LOG: FLYSTREAM_LOG2 } = require_flystream_log_messages();
     var { parseMasterPlaylist } = require_hls_master_playlist_parser();
     var {
       FLYSTREAM_VARIANT_RE,
@@ -763,140 +873,171 @@ var require_flystream_hls_variant_expansion = __commonJS({
       const rest = (lines[1] || "").split(" \xB7 ").slice(1).filter((part) => !stream.size || part !== stream.size);
       return [head, [label].concat(rest).filter(Boolean).join(" \xB7 ")].join("\n");
     }
-    function fetchTextWithTimeout(url, headers, timeoutMs) {
-      return __async(this, null, function* () {
-        const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
-        const controller = hasAbort ? new AbortController() : null;
-        const init = controller ? { headers: headers || {}, signal: controller.signal } : { headers: headers || {} };
-        const work = fetch(url, init).then((res) => res && res.ok ? res.text() : null);
-        try {
-          return yield withTimeout2(work, timeoutMs, "FlyStream master");
-        } catch (err) {
-          if (controller)
-            controller.abort();
-          throw err;
+    var MAX_CONCURRENT_FETCHES = 12;
+    var playlistCooldown = new UpstreamCooldown({ name: "FlyStream playlists", floorMs: 10 * 60 * 1e3 });
+    function isRateLimited() {
+      return playlistCooldown.isActive();
+    }
+    function fetchPlaylistText(url, headers, hardMs) {
+      if (isRateLimited())
+        return Promise.resolve(null);
+      const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
+      const controller = hasAbort ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), hardMs) : null;
+      const init = controller ? { headers: headers || {}, signal: controller.signal } : { headers: headers || {} };
+      const work = fetch(url, init).then((res) => {
+        const wasActive = playlistCooldown.isActive();
+        if (playlistCooldown.observe(res)) {
+          if (!wasActive) {
+            const retryAfter = res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
+            console.warn(...FLYSTREAM_LOG2.playlistRateLimited(retryAfter, playlistCooldown.remainingMs()));
+          }
+          return null;
         }
+        return res && res.ok ? res.text() : null;
+      });
+      const bounded = controller ? work : withTimeout2(work, hardMs, "FlyStream master");
+      return bounded.catch(() => null).then((text) => {
+        if (timer !== null && typeof clearTimeout === "function")
+          clearTimeout(timer);
+        return text;
       });
     }
-    function expandStream(stream, timeoutMs) {
-      return __async(this, null, function* () {
-        if (!/\.m3u8(?:[?#]|$)/i.test(stream.url))
-          return { rows: [stream], single: null, timedOut: false };
-        try {
-          const text = yield fetchTextWithTimeout(stream.url, stream.headers || {}, timeoutMs);
-          if (text == null)
-            return { rows: [stream], single: null, timedOut: false };
-          if (SEPARATE_AUDIO_RE.test(text))
-            return { rows: [stream], single: null, timedOut: false };
-          const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
-          if (variants.length < 2) {
-            const timelineHash = hashMediaTimeline(text);
-            const single = timelineHash && FLYSTREAM_INDEX_RE.test(stream.url) && Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality) ? { stream, timelineHash, quality: stream.quality } : null;
-            return { rows: [stream], single, timedOut: false };
-          }
-          const urls = variants.map(variantRowUrl);
-          if (urls.some((u) => !u))
-            return { rows: [stream], single: null, timedOut: false };
-          const prefix = namePrefix(stream.name);
-          const rows = [];
-          let top = null;
-          for (let i = 0; i < variants.length; i++) {
-            const v = variants[i];
-            const q = qualityFromResolution(v.width, v.height);
-            if (!q)
-              continue;
-            if (!top)
-              top = q;
-            rows.push(
-              Object.assign({}, stream, {
-                name: `${prefix} - ${q}`,
-                title: titleFor(stream, q, [v.width && v.height ? `${v.width}\xD7${v.height}` : ""]),
-                url: urls[i],
-                quality: q
-              })
-            );
-          }
-          if (rows.length < 2)
-            return { rows: [stream], single: null, timedOut: false };
-          const best = rows.reduce((a, b) => rank(b.quality) > rank(a.quality) ? b : a).quality;
-          rows.push(
-            Object.assign({}, stream, {
-              name: `${prefix} - Auto`,
-              title: titleFor(stream, `Auto (up to ${best})`),
-              quality: "Auto"
-            })
-          );
-          return { rows, single: null, timedOut: false };
-        } catch (err) {
-          const timedOut = Boolean(err && /FlyStream master \d+ms/.test(String(err.message || err)));
-          return { rows: [stream], single: null, timedOut };
-        }
-      });
+    function rowsFromText(stream, text) {
+      if (text === void 0)
+        return { rows: [stream], single: null, timedOut: true };
+      if (text == null || SEPARATE_AUDIO_RE.test(text))
+        return { rows: [stream], single: null, timedOut: false };
+      const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
+      if (variants.length < 2) {
+        const timelineHash = hashMediaTimeline(text);
+        const single = timelineHash && FLYSTREAM_INDEX_RE.test(stream.url) && Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality) ? { stream, timelineHash, quality: stream.quality } : null;
+        return { rows: [stream], single, timedOut: false };
+      }
+      const urls = variants.map(variantRowUrl);
+      if (urls.some((u) => !u))
+        return { rows: [stream], single: null, timedOut: false };
+      const prefix = namePrefix(stream.name);
+      const rows = [];
+      for (let i = 0; i < variants.length; i++) {
+        const v = variants[i];
+        const q = qualityFromResolution(v.width, v.height);
+        if (!q)
+          continue;
+        rows.push(
+          Object.assign({}, stream, {
+            name: `${prefix} - ${q}`,
+            title: titleFor(stream, q, [v.width && v.height ? `${v.width}\xD7${v.height}` : ""]),
+            url: urls[i],
+            quality: q
+          })
+        );
+      }
+      if (rows.length < 2)
+        return { rows: [stream], single: null, timedOut: false };
+      const best = rows.reduce((a, b) => rank(b.quality) > rank(a.quality) ? b : a).quality;
+      rows.push(
+        Object.assign({}, stream, {
+          name: `${prefix} - Auto`,
+          title: titleFor(stream, `Auto (up to ${best})`),
+          quality: "Auto"
+        })
+      );
+      return { rows, single: null, timedOut: false };
     }
     function rank(q) {
       return q === "4K" ? 2160 : parseInt(q, 10) || 0;
     }
     function expandHlsVariants2(streams, timeoutMs, info) {
       return __async(this, null, function* () {
-        const parts = yield Promise.all(streams.map((s) => expandStream(s, timeoutMs)));
-        const out = [];
-        const seen = /* @__PURE__ */ new Set();
-        const pushUnique = (s) => {
-          const key = s.url + "|" + s.quality;
-          if (seen.has(key))
-            return;
-          seen.add(key);
-          out.push(s);
-        };
-        let hadTimeout = false;
-        const singleGroups = /* @__PURE__ */ new Map();
-        for (const part of parts) {
-          if (part.timedOut)
-            hadTimeout = true;
-          for (const s of part.rows)
-            pushUnique(s);
-          if (part.single) {
-            let group = singleGroups.get(part.single.timelineHash);
-            if (!group) {
-              group = [];
-              singleGroups.set(part.single.timelineHash, group);
-            }
-            group.push(part.single);
-          }
+        const out = info && typeof info === "object" ? info : {};
+        const hardMs = Math.max(timeoutMs, Number(out.hardTimeoutMs) || 0);
+        out.hadTimeout = false;
+        out.synthesizedAuto = false;
+        out.rateLimited = isRateLimited();
+        out.late = null;
+        if (out.rateLimited)
+          return streams.slice();
+        const limit = makeConcurrencyLimiter(MAX_CONCURRENT_FETCHES);
+        const bodies = streams.map(
+          (s) => /\.m3u8(?:[?#]|$)/i.test(s.url) ? limit(() => fetchPlaylistText(s.url, s.headers || {}, hardMs)) : Promise.resolve(null)
+        );
+        const PENDING = {};
+        let timer = null;
+        const deadline = typeof setTimeout === "function" ? new Promise((r) => timer = setTimeout(() => r(PENDING), timeoutMs)) : null;
+        const firstTexts = yield Promise.all(
+          bodies.map((b) => (deadline ? Promise.race([b, deadline]) : b).then((t) => t === PENDING ? void 0 : t))
+        );
+        if (timer !== null && typeof clearTimeout === "function")
+          clearTimeout(timer);
+        const first = assemble(streams, firstTexts);
+        out.rateLimited = isRateLimited();
+        out.hadTimeout = first.hadTimeout;
+        out.synthesizedAuto = first.synthesizedAuto;
+        if (first.hadTimeout && hardMs > timeoutMs) {
+          out.late = Promise.all(bodies).then((texts) => assemble(streams, texts).rows);
         }
-        let synthesizedAuto = false;
-        for (const group of singleGroups.values()) {
-          const byQuality = /* @__PURE__ */ new Map();
-          for (const item of group) {
-            if (!byQuality.has(item.quality))
-              byQuality.set(item.quality, item);
-          }
-          if (byQuality.size < 2)
-            continue;
-          const entries = Array.from(byQuality.values()).sort((a, b) => rank(b.quality) - rank(a.quality)).slice(0, MAX_AUTO_VARIANTS);
-          const autoUrl = buildAutoUrl(entries.map((e) => ({ url: e.stream.url, quality: e.quality })));
-          if (!autoUrl)
-            continue;
-          const base = entries[0].stream;
-          const best = entries[0].quality;
-          const autoRow = Object.assign({}, base, {
-            name: "FlyStream - Auto",
-            title: autoTitleFor(base, `Auto (up to ${best})`),
-            url: autoUrl,
-            quality: "Auto"
-          });
-          delete autoRow.size;
-          pushUnique(autoRow);
-          synthesizedAuto = true;
-        }
-        if (info && typeof info === "object") {
-          info.hadTimeout = hadTimeout;
-          info.synthesizedAuto = synthesizedAuto;
-        }
-        return out;
+        return first.rows;
       });
     }
-    module2.exports = { expandHlsVariants: expandHlsVariants2, qualityFromResolution, hashMediaTimeline };
+    function assemble(streams, texts) {
+      const parts = streams.map((s, i) => rowsFromText(s, texts[i]));
+      const out = [];
+      const seen = /* @__PURE__ */ new Set();
+      const pushUnique = (s) => {
+        const key = s.url + "|" + s.quality;
+        if (seen.has(key))
+          return;
+        seen.add(key);
+        out.push(s);
+      };
+      let hadTimeout = false;
+      const singleGroups = /* @__PURE__ */ new Map();
+      for (const part of parts) {
+        if (part.timedOut)
+          hadTimeout = true;
+        for (const s of part.rows)
+          pushUnique(s);
+        if (part.single) {
+          let group = singleGroups.get(part.single.timelineHash);
+          if (!group) {
+            group = [];
+            singleGroups.set(part.single.timelineHash, group);
+          }
+          group.push(part.single);
+        }
+      }
+      let synthesizedAuto = false;
+      for (const group of singleGroups.values()) {
+        const byQuality = /* @__PURE__ */ new Map();
+        for (const item of group) {
+          if (!byQuality.has(item.quality))
+            byQuality.set(item.quality, item);
+        }
+        if (byQuality.size < 2)
+          continue;
+        const entries = Array.from(byQuality.values()).sort((a, b) => rank(b.quality) - rank(a.quality)).slice(0, MAX_AUTO_VARIANTS);
+        const autoUrl = buildAutoUrl(entries.map((e) => ({ url: e.stream.url, quality: e.quality })));
+        if (!autoUrl)
+          continue;
+        const base = entries[0].stream;
+        const best = entries[0].quality;
+        const autoRow = Object.assign({}, base, {
+          name: "FlyStream - Auto",
+          title: autoTitleFor(base, `Auto (up to ${best})`),
+          url: autoUrl,
+          quality: "Auto"
+        });
+        delete autoRow.size;
+        pushUnique(autoRow);
+        synthesizedAuto = true;
+      }
+      return { rows: out, hadTimeout, synthesizedAuto };
+    }
+    function resetRateLimit() {
+      playlistCooldown.reset();
+    }
+    module2.exports = { expandHlsVariants: expandHlsVariants2, qualityFromResolution, hashMediaTimeline, isRateLimited, resetRateLimit, MAX_CONCURRENT_FETCHES };
   }
 });
 
@@ -913,6 +1054,7 @@ var { sortByQuality, withTimeout, TtlCache } = require_provider_utils();
 var { fetchApiStreams } = require_flystream_api_streams();
 var { fetchTitleMetadata } = require_tmdb_title_metadata();
 var { expandHlsVariants } = require_flystream_hls_variant_expansion();
+var { FLYSTREAM_LOG } = require_flystream_log_messages();
 var LOOKUP_BUDGET_MS = 8e3;
 var MIN_SPLIT_MS = 600;
 var MAX_SPLIT_MS = 4500;
@@ -948,7 +1090,7 @@ function loadPage(url) {
           return response.result;
         }
       } catch (cbErr) {
-        console.warn("[FlyStream] challengeBrowser error, falling back to fetch:", cbErr.message || cbErr);
+        console.warn(...FLYSTREAM_LOG.browserFallback(cbErr.message || cbErr));
       }
     }
     const res = yield fetch(url, {
@@ -957,7 +1099,7 @@ function loadPage(url) {
       cache: "no-store"
     });
     if (res.status === 403 || res.status === 401) {
-      console.warn(`[FlyStream] Endpoint gated (${res.status}) on ${url}`);
+      console.warn(...FLYSTREAM_LOG.endpointGated(res.status, url));
       return null;
     }
     if (!res.ok) {
@@ -1047,6 +1189,8 @@ function splitVariants(result, startedAt, opts, info) {
     const left = startedAt ? LOOKUP_BUDGET_MS - (Date.now() - startedAt) : MAX_SPLIT_MS;
     if (left < MIN_SPLIT_MS)
       return result.streams;
+    if (info)
+      info.hardTimeoutMs = LATE_SPLIT_MS;
     return expandHlsVariants(result.streams, Math.min(MAX_SPLIT_MS, left), info);
   });
 }
@@ -1066,14 +1210,14 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
         episode: e
       }, opts);
       if (!result.ok)
-        console.warn(`[FlyStream] API call failed (${result.reason}) for ${cacheKey}`);
+        console.warn(...FLYSTREAM_LOG.apiFailed(result.reason, cacheKey));
       if (result.recovery && !(opts && opts.afterRecovery)) {
         result.recovery.then((recovered) => {
           if (!recovered)
             return null;
           streamCache.deleteWhere((v) => v && v.error === "upstream_forbidden");
           return resolveStreams(tmdbId, normType, s, e, cacheKey, Object.assign({}, opts, { afterRecovery: true })).then(
-            (o) => console.log(`[FlyStream] retry after session recovery: ${o.error || o.streams.length + " stream(s)"} for ${cacheKey}`)
+            (o) => console.log(...FLYSTREAM_LOG.recoveryRetry(o.error || o.streams.length + " stream(s)", cacheKey))
           );
         }).catch(() => {
         });
@@ -1082,7 +1226,7 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
         result.late.then((late) => late && late.ok && late.streams.length ? splitVariants(late, 0, opts) : null).then((lateStreams) => {
           if (lateStreams && lateStreams.length) {
             streamCache.set(cacheKey, { streams: sortByQuality(lateStreams) }, CACHE_TTL_MS);
-            console.log(`[FlyStream] late result cached: ${lateStreams.length} stream(s) for ${cacheKey}`);
+            console.log(...FLYSTREAM_LOG.lateResultCached(lateStreams.length, cacheKey));
           }
         }).catch(() => {
         });
@@ -1096,16 +1240,18 @@ function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       }
       streamCache.set(cacheKey, outcome, ttl);
       if (result.ok)
-        console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
-      if (opts && opts.splitVariants && result.ok && result.via !== "companion" && result.streams.length >= 2 && splitInfo.hadTimeout && !splitInfo.synthesizedAuto) {
-        expandHlsVariants(result.streams, LATE_SPLIT_MS).then((bgStreams) => {
+        console.log(...FLYSTREAM_LOG.streamsFound(streams.length, cacheKey));
+      if (splitInfo.late) {
+        splitInfo.late.then((bgStreams) => {
           if (bgStreams && bgStreams.length > streams.length) {
             streamCache.set(cacheKey, { streams: sortByQuality(bgStreams) }, CACHE_TTL_MS);
-            console.log(`[FlyStream] late Auto synthesis cached: ${bgStreams.length} stream(s) for ${cacheKey}`);
+            console.log(...FLYSTREAM_LOG.lateAutoCached(bgStreams.length, cacheKey));
           }
         }).catch(() => {
         });
       }
+      if (splitInfo.rateLimited)
+        console.warn(...FLYSTREAM_LOG.splitSkippedCooldown(cacheKey));
       return outcome;
     } catch (err) {
       console.error("[FlyStream] getStreams error:", err.message || err);
