@@ -12,7 +12,10 @@ Safety:
     "verify you are human" checkpoint is detected (exit code 2). Never solves,
     waits out, or bypasses anti-bot challenges.
   - Redacts sensitive request/response headers (Authorization, Cookie,
-    Set-Cookie, X-API-Key) from saved JSON logs.
+    Set-Cookie, Proxy-Authorization, X-API-Key) from the JSON log, and rewrites
+    the HAR after recording so those headers and every cookie value are redacted
+    there too (Playwright records HAR headers verbatim; it has no redaction option).
+  - URLs and query strings are kept as captured: treat logs as private.
 
 Usage:
     ~/.claude/skills/.venv/bin/python3 scripts/netlog_probe.py --url "https://example.com"
@@ -29,8 +32,6 @@ import sys
 from datetime import datetime
 from urllib.parse import urlparse
 
-from patchright.async_api import async_playwright
-
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output")
 
 REDACTED_HEADERS = {"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"}
@@ -42,13 +43,74 @@ CHECKPOINT_TEXT_RE = re.compile(
 MEDIA_EXT_RE = re.compile(r"\.(?:m3u8|mp4|m4s|mpd|ts|vtt|srt)(?:$|[?#])|bcdn", re.I)
 MAX_WS_PAYLOAD = 2000
 MAX_HTML_SNIPPET = 500
+CHECKPOINT_POLL_SEC = 0.5
+REDACTED = "<REDACTED>"
 
 
 def redact_headers(headers):
     out = {}
     for k, v in (headers or {}).items():
-        out[k] = "<REDACTED>" if str(k).lower() in REDACTED_HEADERS else v
+        out[k] = REDACTED if str(k).lower() in REDACTED_HEADERS else v
     return out
+
+
+def _redact_har_message(msg):
+    """Redact one HAR request/response object in place; returns the number of values redacted."""
+    count = 0
+    for h in msg.get("headers") or []:
+        if isinstance(h, dict) and str(h.get("name", "")).lower() in REDACTED_HEADERS and h.get("value") != REDACTED:
+            h["value"] = REDACTED
+            count += 1
+    for c in msg.get("cookies") or []:
+        if isinstance(c, dict) and "value" in c and c["value"] != REDACTED:
+            c["value"] = REDACTED
+            count += 1
+    return count
+
+
+def redact_har_data(har):
+    """Redact sensitive headers and all cookie values in a parsed HAR dict, in place.
+
+    O(e + h) for e entries with h headers/cookies in total. Returns the number of values redacted.
+    """
+    count = 0
+    for entry in ((har or {}).get("log") or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        for side in ("request", "response"):
+            msg = entry.get(side)
+            if isinstance(msg, dict):
+                count += _redact_har_message(msg)
+    return count
+
+
+def redact_har_file(path):
+    """Rewrite a HAR file with redact_har_data. Returns the count, or None if it cannot be read."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            har = json.load(f)
+    except (OSError, ValueError):
+        return None
+    count = redact_har_data(har)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(har, f)
+    os.replace(tmp, path)
+    return count
+
+
+async def wait_watching_for_checkpoint(page, wait_sec, poll_sec=CHECKPOINT_POLL_SEC):
+    """Sleep up to wait_sec, checking for a checkpoint every poll_sec; returns its reason or None."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + max(0.0, wait_sec)
+    while True:
+        reason = await detect_checkpoint(page)
+        if reason:
+            return reason
+        left = end - loop.time()
+        if left <= 0:
+            return None
+        await asyncio.sleep(min(poll_sec, left))
 
 
 async def detect_checkpoint(page):
@@ -77,6 +139,8 @@ async def inspect_url(
     save_har: bool = False,
     output_dir: str = OUTPUT_DIR,
 ):
+    from patchright.async_api import async_playwright
+
     os.makedirs(output_dir, exist_ok=True)
     domain = urlparse(url).netloc.replace(":", "_") or "target"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -227,17 +291,11 @@ async def inspect_url(
             print(f"[*] Navigating to {url}...")
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
 
-            checkpoint_reason = await detect_checkpoint(page)
+            print(f"[*] DOM Loaded. Watching dynamic network traffic ({wait_sec}s)...")
+            checkpoint_reason = await wait_watching_for_checkpoint(page, wait_sec)
             if checkpoint_reason:
                 summary["checkpoint_detected"] = checkpoint_reason
                 print(f"[!] Checkpoint detected — stopping immediately: {checkpoint_reason}")
-            else:
-                print(f"[*] DOM Loaded. Waiting for dynamic network traffic ({wait_sec}s)...")
-                await asyncio.sleep(wait_sec)
-                checkpoint_reason = await detect_checkpoint(page)
-                if checkpoint_reason:
-                    summary["checkpoint_detected"] = checkpoint_reason
-                    print(f"[!] Checkpoint detected — stopping immediately: {checkpoint_reason}")
 
             summary["frames"] = [f.url for f in page.frames if f != page.main_frame]
             print(f"[*] Detected {len(page.frames)} active frame(s).")
@@ -256,6 +314,12 @@ async def inspect_url(
         # Closing context finalizes HAR output when record_har_path is set.
         await context.close()
         await browser.close()
+
+    if har_path:
+        redacted = redact_har_file(har_path)
+        summary["har_redacted_values"] = redacted
+        if redacted is None:
+            print(f"[-] HAR could not be read for redaction; delete it before sharing: {har_path}")
 
     with open(log_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
