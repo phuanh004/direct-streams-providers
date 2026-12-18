@@ -25,6 +25,7 @@ const {
   allSettled,
 } = require("../shared/provider-utils");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
+const { parseRetryAfterMs } = require("../shared/upstream-rate-limit");
 
 const VIDLINK_API = "https://vidlink.pro/api/b";
 const ENC_API = "https://enc-dec.app/api/enc-vidlink";
@@ -99,7 +100,7 @@ async function fetchWithRetry(url, headers, retries = 2, baseDelay = 600) {
         ? res.headers.get("retry-after")
         : null;
       const delayMs = retryAfter
-        ? Math.min(parseInt(retryAfter, 10) * 1000 || baseDelay, 4000)
+        ? Math.min(parseRetryAfterMs(retryAfter) || baseDelay, 4000)
         : baseDelay * Math.pow(2, attempt) + Math.random() * 200;
       await sleep(delayMs);
       continue;
