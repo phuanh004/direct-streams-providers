@@ -227,6 +227,93 @@ var require_hls_master_playlist_parser = __commonJS({
   }
 });
 
+// src/shared/upstream-rate-limit.js
+var require_upstream_rate_limit = __commonJS({
+  "src/shared/upstream-rate-limit.js"(exports2, module2) {
+    function readHeader(res, name) {
+      return res && res.headers && typeof res.headers.get === "function" ? res.headers.get(name) : null;
+    }
+    function parseRetryAfterMs2(value, nowMs) {
+      if (value == null || value === "")
+        return 0;
+      const raw = String(value).trim();
+      if (/^\d+(?:\.\d+)?$/.test(raw))
+        return Math.max(0, Number(raw) * 1e3);
+      const at = Date.parse(raw);
+      if (!isFinite(at))
+        return 0;
+      return Math.max(0, at - (nowMs == null ? Date.now() : nowMs));
+    }
+    var UpstreamCooldown = class {
+      /** @param {{ name?: string, floorMs?: number }} [opts] */
+      constructor(opts) {
+        const o = opts || {};
+        this.name = o.name || "upstream";
+        this.floorMs = o.floorMs == null ? 10 * 60 * 1e3 : o.floorMs;
+        this.until = 0;
+      }
+      now() {
+        return Date.now();
+      }
+      /** Statuses that mean "slow down". Subclasses may add e.g. 492 or 503. */
+      isBackoffStatus(status) {
+        return status === 429;
+      }
+      /** Cooldown for one back-off answer: never shorter than floorMs. */
+      cooldownMsFor(res) {
+        return Math.max(this.floorMs, parseRetryAfterMs2(readHeader(res, "retry-after"), this.now()));
+      }
+      isActive() {
+        return this.now() < this.until;
+      }
+      remainingMs() {
+        return Math.max(0, this.until - this.now());
+      }
+      /**
+       * Feed every upstream response through here.
+       * @returns {boolean} true when the response was a back-off answer (cooldown started/extended)
+       */
+      observe(res) {
+        if (!res || !this.isBackoffStatus(res.status))
+          return false;
+        const until = this.now() + this.cooldownMsFor(res);
+        if (until > this.until)
+          this.until = until;
+        return true;
+      }
+      reset() {
+        this.until = 0;
+      }
+    };
+    function makeConcurrencyLimiter(k) {
+      const max = Math.max(1, k | 0);
+      let active = 0;
+      let head = 0;
+      let queue = [];
+      const pump = () => {
+        while (active < max && head < queue.length) {
+          const job = queue[head];
+          queue[head++] = null;
+          if (head === queue.length) {
+            queue = [];
+            head = 0;
+          }
+          active++;
+          Promise.resolve().then(job.fn).then(job.resolve, job.reject).then(() => {
+            active--;
+            pump();
+          });
+        }
+      };
+      return (fn) => new Promise((resolve, reject) => {
+        queue.push({ fn, resolve, reject });
+        pump();
+      });
+    }
+    module2.exports = { parseRetryAfterMs: parseRetryAfterMs2, UpstreamCooldown, makeConcurrencyLimiter };
+  }
+});
+
 // src/7movies/index.js
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 var MEDIA_UA = "okhttp/4.12.0";
@@ -240,6 +327,7 @@ var {
   allSettled
 } = require_provider_utils();
 var { parseMasterPlaylist } = require_hls_master_playlist_parser();
+var { parseRetryAfterMs } = require_upstream_rate_limit();
 var VIDLINK_API = "https://vidlink.pro/api/b";
 var ENC_API = "https://enc-dec.app/api/enc-vidlink";
 var SEVENMOVIES_ORIGIN = "https://7movies.ac";
@@ -300,7 +388,7 @@ function fetchWithRetry(url, headers, retries = 2, baseDelay = 600) {
         return res;
       if (RETRYABLE_STATUS[res.status] && attempt < retries) {
         const retryAfter = res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
-        const delayMs = retryAfter ? Math.min(parseInt(retryAfter, 10) * 1e3 || baseDelay, 4e3) : baseDelay * Math.pow(2, attempt) + Math.random() * 200;
+        const delayMs = retryAfter ? Math.min(parseRetryAfterMs(retryAfter) || baseDelay, 4e3) : baseDelay * Math.pow(2, attempt) + Math.random() * 200;
         yield sleep(delayMs);
         continue;
       }

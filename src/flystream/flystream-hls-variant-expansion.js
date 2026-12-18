@@ -14,6 +14,8 @@
  */
 
 const { withTimeout } = require("../shared/provider-utils");
+const { UpstreamCooldown, makeConcurrencyLimiter } = require("../shared/upstream-rate-limit");
+const { FLYSTREAM_LOG } = require("./flystream-log-messages");
 const { parseMasterPlaylist } = require("../shared/hls-master-playlist-parser");
 const {
   FLYSTREAM_VARIANT_RE,
@@ -101,72 +103,90 @@ function autoTitleFor(stream, label) {
   return [head, [label].concat(rest).filter(Boolean).join(" · ")].join("\n");
 }
 
-// Fetches a playlist body with one shared timeout covering BOTH headers and res.text().
-// QuickJS/Hermes safe: degrades to withTimeout when AbortController is unavailable.
-async function fetchTextWithTimeout(url, headers, timeoutMs) {
-  const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
-  const controller = hasAbort ? new AbortController() : null;
-  const init = controller ? { headers: headers || {}, signal: controller.signal } : { headers: headers || {} };
-  const work = fetch(url, init).then((res) => (res && res.ok ? res.text() : null));
-  try {
-    return await withTimeout(work, timeoutMs, "FlyStream master");
-  } catch (err) {
-    if (controller) controller.abort();
-    throw err;
-  }
+// FlyStream rate-limits per client IP, and the player shares this host's IP: every playlist fetched
+// here counts against the player's own requests. Hence one fetch per source, a cap on parallel
+// downloads, and no fetches at all for max(10 min, Retry-After) after a 429 (shared by all titles).
+const MAX_CONCURRENT_FETCHES = 12;
+const playlistCooldown = new UpstreamCooldown({ name: "FlyStream playlists", floorMs: 10 * 60 * 1000 });
+
+/** True while the 429 cooldown is running. */
+function isRateLimited() {
+  return playlistCooldown.isActive();
 }
 
-async function expandStream(stream, timeoutMs) {
-  if (!/\.m3u8(?:[?#]|$)/i.test(stream.url)) return { rows: [stream], single: null, timedOut: false };
-  try {
-    const text = await fetchTextWithTimeout(stream.url, stream.headers || {}, timeoutMs);
-    if (text == null) return { rows: [stream], single: null, timedOut: false };
-    if (SEPARATE_AUDIO_RE.test(text)) return { rows: [stream], single: null, timedOut: false };
-    const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
-    if (variants.length < 2) {
-      const timelineHash = hashMediaTimeline(text);
-      const single =
-        timelineHash &&
-        FLYSTREAM_INDEX_RE.test(stream.url) &&
-        Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality)
-          ? { stream, timelineHash, quality: stream.quality }
-          : null;
-      return { rows: [stream], single, timedOut: false };
+// One playlist download, aborted at `hardMs` (headers + body). Resolves the body text, or null on
+// non-2xx, 429, abort or network error; never rejects. Without AbortController (QuickJS/Hermes) the
+// cap is a race and the body is left to finish.
+function fetchPlaylistText(url, headers, hardMs) {
+  if (isRateLimited()) return Promise.resolve(null);
+  const hasAbort = typeof AbortController === "function" && typeof setTimeout === "function";
+  const controller = hasAbort ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), hardMs) : null;
+  const init = controller ? { headers: headers || {}, signal: controller.signal } : { headers: headers || {} };
+  const work = fetch(url, init).then((res) => {
+    const wasActive = playlistCooldown.isActive();
+    if (playlistCooldown.observe(res)) {
+      if (!wasActive) {
+        const retryAfter = res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
+        console.warn(...FLYSTREAM_LOG.playlistRateLimited(retryAfter, playlistCooldown.remainingMs()));
+      }
+      return null;
     }
-    const urls = variants.map(variantRowUrl);
-    if (urls.some((u) => !u)) return { rows: [stream], single: null, timedOut: false };
+    return res && res.ok ? res.text() : null;
+  });
+  const bounded = controller ? work : withTimeout(work, hardMs, "FlyStream master");
+  return bounded
+    .catch(() => null)
+    .then((text) => {
+      if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+      return text;
+    });
+}
 
-    const prefix = namePrefix(stream.name);
-    const rows = [];
-    let top = null;
-    for (let i = 0; i < variants.length; i++) {
-      const v = variants[i];
-      const q = qualityFromResolution(v.width, v.height);
-      if (!q) continue;
-      if (!top) top = q;
-      rows.push(
-        Object.assign({}, stream, {
-          name: `${prefix} - ${q}`,
-          title: titleFor(stream, q, [v.width && v.height ? `${v.width}×${v.height}` : ""]),
-          url: urls[i],
-          quality: q,
-        })
-      );
-    }
-    if (rows.length < 2) return { rows: [stream], single: null, timedOut: false };
-    const best = rows.reduce((a, b) => (rank(b.quality) > rank(a.quality) ? b : a)).quality;
+// Pure: one source's playlist body -> its rows, plus single-quality info for Auto grouping.
+// `text` undefined = not downloaded by the soft deadline; null = download failed.
+function rowsFromText(stream, text) {
+  if (text === undefined) return { rows: [stream], single: null, timedOut: true };
+  if (text == null || SEPARATE_AUDIO_RE.test(text)) return { rows: [stream], single: null, timedOut: false };
+  const variants = parseMasterPlaylist(text, stream.url).filter((v) => v.url && (v.width || v.height));
+  if (variants.length < 2) {
+    const timelineHash = hashMediaTimeline(text);
+    const single =
+      timelineHash &&
+      FLYSTREAM_INDEX_RE.test(stream.url) &&
+      Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, stream.quality)
+        ? { stream, timelineHash, quality: stream.quality }
+        : null;
+    return { rows: [stream], single, timedOut: false };
+  }
+  const urls = variants.map(variantRowUrl);
+  if (urls.some((u) => !u)) return { rows: [stream], single: null, timedOut: false };
+
+  const prefix = namePrefix(stream.name);
+  const rows = [];
+  for (let i = 0; i < variants.length; i++) {
+    const v = variants[i];
+    const q = qualityFromResolution(v.width, v.height);
+    if (!q) continue;
     rows.push(
       Object.assign({}, stream, {
-        name: `${prefix} - Auto`,
-        title: titleFor(stream, `Auto (up to ${best})`),
-        quality: "Auto",
+        name: `${prefix} - ${q}`,
+        title: titleFor(stream, q, [v.width && v.height ? `${v.width}×${v.height}` : ""]),
+        url: urls[i],
+        quality: q,
       })
     );
-    return { rows, single: null, timedOut: false };
-  } catch (err) {
-    const timedOut = Boolean(err && /FlyStream master \d+ms/.test(String(err.message || err)));
-    return { rows: [stream], single: null, timedOut };
   }
+  if (rows.length < 2) return { rows: [stream], single: null, timedOut: false };
+  const best = rows.reduce((a, b) => (rank(b.quality) > rank(a.quality) ? b : a)).quality;
+  rows.push(
+    Object.assign({}, stream, {
+      name: `${prefix} - Auto`,
+      title: titleFor(stream, `Auto (up to ${best})`),
+      quality: "Auto",
+    })
+  );
+  return { rows, single: null, timedOut: false };
 }
 
 function rank(q) {
@@ -175,14 +195,55 @@ function rank(q) {
 
 /**
  * @param {Array} streams mapped FlyStream streams (each with url, name, title, headers)
- * @param {number} timeoutMs per-master bound; all masters are fetched in parallel
- * @param {object} [info] optional out-object populated with { hadTimeout, synthesizedAuto }
+ * @param {number} timeoutMs soft deadline for this answer; unfinished downloads keep running
+ * @param {object} [info] in: { hardTimeoutMs } (default timeoutMs) caps each download.
+ *   out: { hadTimeout, synthesizedAuto, rateLimited, late }. `late` is set when a download overran
+ *   the soft deadline and hardTimeoutMs > timeoutMs; it resolves to the full expansion built from
+ *   the same downloads.
  * @returns {Promise<Array>} variant rows + Auto row per splittable master, synthesized Auto row
  *   for aligned single-quality sources (2+ distinct qualities sharing one #EXTINF timeline),
  *   others unchanged; duplicate URLs dropped.
+ *
+ * Upstream requests per call: <= n (one per .m3u8 source), 0 while rate-limited.
+ * Time O(n + Σm) for n sources of m bytes; peak in-flight downloads <= MAX_CONCURRENT_FETCHES.
  */
 async function expandHlsVariants(streams, timeoutMs, info) {
-  const parts = await Promise.all(streams.map((s) => expandStream(s, timeoutMs)));
+  const out = info && typeof info === "object" ? info : {};
+  const hardMs = Math.max(timeoutMs, Number(out.hardTimeoutMs) || 0);
+  out.hadTimeout = false;
+  out.synthesizedAuto = false;
+  out.rateLimited = isRateLimited();
+  out.late = null;
+  if (out.rateLimited) return streams.slice();
+
+  const limit = makeConcurrencyLimiter(MAX_CONCURRENT_FETCHES);
+  const bodies = streams.map((s) =>
+    /\.m3u8(?:[?#]|$)/i.test(s.url) ? limit(() => fetchPlaylistText(s.url, s.headers || {}, hardMs)) : Promise.resolve(null)
+  );
+
+  // One soft-deadline timer for the whole batch.
+  const PENDING = {};
+  let timer = null;
+  const deadline =
+    typeof setTimeout === "function" ? new Promise((r) => (timer = setTimeout(() => r(PENDING), timeoutMs))) : null;
+  const firstTexts = await Promise.all(
+    bodies.map((b) => (deadline ? Promise.race([b, deadline]) : b).then((t) => (t === PENDING ? undefined : t)))
+  );
+  if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+
+  const first = assemble(streams, firstTexts);
+  out.rateLimited = isRateLimited();
+  out.hadTimeout = first.hadTimeout;
+  out.synthesizedAuto = first.synthesizedAuto;
+  if (first.hadTimeout && hardMs > timeoutMs) {
+    out.late = Promise.all(bodies).then((texts) => assemble(streams, texts).rows);
+  }
+  return first.rows;
+}
+
+// Pure: rows for every source plus synthesized Auto rows. O(n + Σm) time.
+function assemble(streams, texts) {
+  const parts = streams.map((s, i) => rowsFromText(s, texts[i]));
   const out = [];
   const seen = new Set();
   const pushUnique = (s) => {
@@ -231,12 +292,12 @@ async function expandHlsVariants(streams, timeoutMs, info) {
     pushUnique(autoRow);
     synthesizedAuto = true;
   }
-
-  if (info && typeof info === "object") {
-    info.hadTimeout = hadTimeout;
-    info.synthesizedAuto = synthesizedAuto;
-  }
-  return out;
+  return { rows: out, hadTimeout, synthesizedAuto };
 }
 
-module.exports = { expandHlsVariants, qualityFromResolution, hashMediaTimeline };
+// Clears the 429 cooldown (tests).
+function resetRateLimit() {
+  playlistCooldown.reset();
+}
+
+module.exports = { expandHlsVariants, qualityFromResolution, hashMediaTimeline, isRateLimited, resetRateLimit, MAX_CONCURRENT_FETCHES };

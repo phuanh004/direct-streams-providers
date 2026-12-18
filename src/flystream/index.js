@@ -26,6 +26,7 @@ const { sortByQuality, withTimeout, TtlCache } = require("../shared/provider-uti
 const { fetchApiStreams } = require("./flystream-api-streams");
 const { fetchTitleMetadata } = require("./tmdb-title-metadata");
 const { expandHlsVariants } = require("./flystream-hls-variant-expansion");
+const { FLYSTREAM_LOG } = require("./flystream-log-messages");
 
 // Variant split budget: the whole lookup must stay under the router's 9 s per-provider deadline
 // (WuPlay / Stremio). Split only if this much is left after the API call, bounded per master.
@@ -84,7 +85,7 @@ async function loadPage(url) {
         return response.result;
       }
     } catch (cbErr) {
-      console.warn("[FlyStream] challengeBrowser error, falling back to fetch:", cbErr.message || cbErr);
+      console.warn(...FLYSTREAM_LOG.browserFallback(cbErr.message || cbErr));
     }
   }
 
@@ -96,7 +97,7 @@ async function loadPage(url) {
   });
 
   if (res.status === 403 || res.status === 401) {
-    console.warn(`[FlyStream] Endpoint gated (${res.status}) on ${url}`);
+    console.warn(...FLYSTREAM_LOG.endpointGated(res.status, url));
     return null;
   }
 
@@ -210,6 +211,8 @@ async function splitVariants(result, startedAt, opts, info) {
   if (!(opts && opts.splitVariants) || !result.streams.length || result.via === "companion") return result.streams;
   const left = startedAt ? LOOKUP_BUDGET_MS - (Date.now() - startedAt) : MAX_SPLIT_MS;
   if (left < MIN_SPLIT_MS) return result.streams;
+  // Only a caller that reads info.late lets downloads outlive the soft deadline.
+  if (info) info.hardTimeoutMs = LATE_SPLIT_MS;
   return expandHlsVariants(result.streams, Math.min(MAX_SPLIT_MS, left), info);
 }
 
@@ -229,7 +232,7 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       season: s,
       episode: e,
     }, opts);
-    if (!result.ok) console.warn(`[FlyStream] API call failed (${result.reason}) for ${cacheKey}`);
+    if (!result.ok) console.warn(...FLYSTREAM_LOG.apiFailed(result.reason, cacheKey));
     // Session recovery (host restarted the browser after a 403): the "forbidden" answers cached
     // meanwhile are stale, so drop them all and look this title up once more (late fill).
     if (result.recovery && !(opts && opts.afterRecovery)) {
@@ -238,7 +241,7 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
           if (!recovered) return null;
           streamCache.deleteWhere((v) => v && v.error === "upstream_forbidden");
           return resolveStreams(tmdbId, normType, s, e, cacheKey, Object.assign({}, opts, { afterRecovery: true })).then((o) =>
-            console.log(`[FlyStream] retry after session recovery: ${o.error || o.streams.length + " stream(s)"} for ${cacheKey}`)
+            console.log(...FLYSTREAM_LOG.recoveryRetry(o.error || o.streams.length + " stream(s)", cacheKey))
           );
         })
         .catch(() => {});
@@ -251,7 +254,7 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
         .then((lateStreams) => {
           if (lateStreams && lateStreams.length) {
             streamCache.set(cacheKey, { streams: sortByQuality(lateStreams) }, CACHE_TTL_MS);
-            console.log(`[FlyStream] late result cached: ${lateStreams.length} stream(s) for ${cacheKey}`);
+            console.log(...FLYSTREAM_LOG.lateResultCached(lateStreams.length, cacheKey));
           }
         })
         .catch(() => {});
@@ -265,29 +268,21 @@ async function resolveStreams(tmdbId, normType, s, e, cacheKey, opts) {
       outcome.error = result.budget ? "budget_exceeded" : result.status === 403 ? "upstream_forbidden" : "lookup_failed";
     }
     streamCache.set(cacheKey, outcome, ttl);
-    if (result.ok) console.log(`[FlyStream] ${streams.length} stream(s) for ${cacheKey}`);
+    if (result.ok) console.log(...FLYSTREAM_LOG.streamsFound(streams.length, cacheKey));
 
-    // Late Auto synthesis: large single-quality media playlists (~474 KB each) can overrun
-    // MAX_SPLIT_MS on the first request; finish downloading in the background and update the
-    // cache so the next request gets the synthesized Auto row immediately.
-    if (
-      opts &&
-      opts.splitVariants &&
-      result.ok &&
-      result.via !== "companion" &&
-      result.streams.length >= 2 &&
-      splitInfo.hadTimeout &&
-      !splitInfo.synthesizedAuto
-    ) {
-      expandHlsVariants(result.streams, LATE_SPLIT_MS)
+    // Downloads that overran MAX_SPLIT_MS keep running up to LATE_SPLIT_MS; splitInfo.late rebuilds
+    // the rows from those same bodies and refreshes the cache, without a second upstream request.
+    if (splitInfo.late) {
+      splitInfo.late
         .then((bgStreams) => {
           if (bgStreams && bgStreams.length > streams.length) {
             streamCache.set(cacheKey, { streams: sortByQuality(bgStreams) }, CACHE_TTL_MS);
-            console.log(`[FlyStream] late Auto synthesis cached: ${bgStreams.length} stream(s) for ${cacheKey}`);
+            console.log(...FLYSTREAM_LOG.lateAutoCached(bgStreams.length, cacheKey));
           }
         })
         .catch(() => {});
     }
+    if (splitInfo.rateLimited) console.warn(...FLYSTREAM_LOG.splitSkippedCooldown(cacheKey));
 
     return outcome;
   } catch (err) {
