@@ -638,6 +638,10 @@ async function route(path, query = {}, baseUrl = "", requestInfo = {}) {
         uptimeSec,
         httpsEnabled: Boolean(STREMIO_HLS_HTTPS_PORT),
         browser,
+        niche: {
+          strategy: resolveNicheStrategy(typeof process !== "undefined" ? process.env : {}),
+          budgets: nicheBudgets.state(),
+        },
       }),
     };
   }

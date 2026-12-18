@@ -6,7 +6,7 @@
 
 A high-performance, low-memory direct video streaming suite that provides fast, account-free streams for **Nuvio**, **WuPlay**, and **Stremio**.
 
-Currently includes **7movies.ac**, **movy.sx**, and **flystream.net** as major providers, plus **NetPlayz** (`netplayz.icu`) in a low-priority niche tier on the Stremio/WuPlay server. All scrapers resolve direct MP4 and HLS streams (up to 4K / 2160p) complete with localized subtitle tracks and ExoPlayer native header forwarding.
+Currently includes **7movies.ac**, **movy.sx**, and **flystream.net** as major providers, plus **NetPlayz** (`netplayz.icu`) and **SweetFox** (`sweetfox.st`, via its Punkflix API) in a low-priority niche tier on the Stremio/WuPlay server. All scrapers resolve direct MP4 and HLS streams (up to 4K / 2160p) complete with localized subtitle tracks and ExoPlayer native header forwarding.
 
 ---
 
@@ -45,7 +45,14 @@ Niche providers live under `src/stremio/` (server/Workers only, not Nuvio client
 - **NetPlayz** (`src/stremio/netplayz-client.js`, `src/stremio/niche-providers.js`) — live pure-HTTP extractor with two browser-free backends:
   - **Bongx** (`h5-api.aoneroom.com` + `hub.netplayz.top?route=bongx4`): direct MP4 streams up to 4K/1080p + multilingual captions for stand-up specials, movies, and TV shows.
   - **Blue VN** (`hub.netplayz.top?route=blue` → `freetube.com.mx` → `moviking.ayama.fun` → `cdn.kaxate.fun`): direct HLS + subtitles for Vietnamese titles (`originalLanguage === "vi"`).
-- **SweetFox** (`sweetfox.st`) — audited and kept as a safe no-op stub (hosts no media directly; upstream servers are Turnstile-gated, HTTP 403-refused + PoW, binary-VM obfuscated, Cloudflare 403-blocked, or duplicate `7Movies`).
+- **SweetFox** (`src/stremio/sweetfox-client.js`) — pure-HTTP adapter over the Punkflix JSON API (`punkflix.net/{movie,tv}/...json`): one request per title returns one fMP4/CMAF HLS master (up to 4K) plus VTT subtitles, labelled `[Niche] SweetFox (Punkflix) - <quality>`. SweetFox's own players are not used: they are Turnstile-gated (`q.vidgold.vip`), refuse third-party use with 403 + proof-of-work (Vidora), are binary-VM obfuscated (VidUp), are Cloudflare-blocked (Cinezo/VidCine), or duplicate `7Movies`.
+- **Upstream handling (both sources):**
+  - Each request's deadline covers the headers and the body (`fetchWithDeadline`).
+  - Concurrent identical lookups, such as `/stream` and `/stremio/stream` for one title, share one upstream walk (`makeSingleFlight`).
+  - SweetFox caches a 403 for 10 min and a 404 for 5 min and never retries them. A Punkflix `429` pauses every SweetFox lookup for max(10 min, `Retry-After`) and is logged once.
+  - NetPlayz caches a metadata error for 30 s and a genuine miss for 5 min.
+  - Log text lives in `src/stremio/niche-log-messages.js`.
+- **Health:** the LAN-only `/companion/health` reports `niche: { strategy, budgets }` alongside the FlyStream state.
 
 ## ✨ Features & Engineering Optimizations
 
@@ -74,7 +81,8 @@ Niche providers live under `src/stremio/` (server/Workers only, not Nuvio client
 
 ### 2b. Bounded Lookups
 - Every provider stays inside the router's 9 s per-provider deadline (`PROVIDER_DEADLINE_MS`): Movy and FlyStream run their own 8 s budgets, and timeouts abort the underlying request where the runtime supports it.
-- Concurrent identical requests share one in-flight lookup (router and FlyStream); failed lookups are cached briefly (30 s), real "no streams" answers longer.
+- Concurrent identical requests share one in-flight lookup (router, FlyStream, SweetFox, NetPlayz); failed lookups are cached briefly (30 s), real "no streams" answers longer.
+- The niche clients' deadlines cover the response body too: a server that sends headers and then stalls is cut off at the deadline, not when it finally finishes.
 
 ### 3. $O(1)$ Time & Auxiliary Space Complexity
 - **Constrained Hardware Optimization**: Android TV streaming devices typically operate with limited RAM (1.5 GB – 2 GB).
@@ -187,7 +195,18 @@ npm run test:offline
 npm test
 ```
 
-`test:offline` runs all 15 offline suites (`test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, `test-niche-tier-offline.js`, `test-flystream-expansion-politeness-offline.js`, and `test-upstream-rate-limit-offline.js`).
+`test:offline` runs all 16 offline Node suites plus the Python unit tests for `scripts/netlog_probe.py` (`python3 -m unittest discover -s scripts -p "test_*.py"`; no browser needed). The Node suites are `test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, `test-niche-tier-offline.js`, `test-flystream-expansion-politeness-offline.js`, `test-upstream-rate-limit-offline.js`, and `test-niche-politeness-offline.js`.
+
+### Network Inspection (`scripts/netlog_probe.py`)
+Use this to find a site's JSON API before writing an adapter. It records one page load in Patchright: HTML documents, XHR/fetch, GraphQL, WebSocket frames, media and subtitle requests, failed requests, child frames, an optional HAR, and a screenshot.
+
+```bash
+~/.claude/skills/.venv/bin/python3 scripts/netlog_probe.py --url "https://example.org/movie/1" --channel chrome --har --wait 5
+```
+
+- **Checkpoint stop:** the page is checked for a CAPTCHA, Turnstile or "verify you are human" checkpoint every 0.5 s during `--wait`. If one appears, the run takes a screenshot and exits with code `2`. It never solves, waits out or bypasses a checkpoint.
+- **Redaction:** `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization` and `X-API-Key` are redacted in the JSON log. The HAR is rewritten after recording so those headers and every cookie value are redacted there too; Playwright has no option for this itself.
+- **Treat output as private:** URLs and query strings are kept as captured, and they can carry tokens. Output goes to `output/`, which is gitignored.
 
 ### Test Suite Output
 The test runner queries live movie and TV show titles, verifying resolution, subtitle counts, and `behaviorHints` structure:

@@ -6,3 +6,4 @@ output/
 .env.local
 .env.*.local
 .vercel
+__pycache__/

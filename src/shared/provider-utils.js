@@ -42,6 +42,17 @@ function qualityRank(quality) {
   return -2;
 }
 
+// Quality class ("4K", "1440p", "1080p", "720p", "480p", "360p") from a video resolution, or null
+// when both are missing. Widescreen encodes keep their width class with a shorter height
+// (1920x800 is a 1080p encode), so the larger of the width and height classes wins.
+function qualityFromResolution(width, height) {
+  const byHeight = (h) => (h >= 2000 ? 2160 : h >= 1300 ? 1440 : h >= 1000 ? 1080 : h >= 700 ? 720 : h >= 460 ? 480 : h ? 360 : 0);
+  const byWidth = (w) => (w >= 3200 ? 2160 : w >= 2400 ? 1440 : w >= 1700 ? 1080 : w >= 1100 ? 720 : w >= 800 ? 480 : w ? 360 : 0);
+  const p = Math.max(byHeight(height || 0), byWidth(width || 0));
+  if (!p) return null;
+  return p === 2160 ? "4K" : p + "p";
+}
+
 // In-place stable sort, highest quality first. O(S log S) time, O(1) extra space.
 function sortByQuality(streams) {
   return streams.sort((a, b) => qualityRank(b.quality) - qualityRank(a.quality));
@@ -187,12 +198,95 @@ class TtlCache {
   }
 }
 
+/**
+ * Single-flight: concurrent calls with the same key share one in-flight promise; the entry is
+ * dropped when it settles, so later calls run again (results belong in a cache, not here).
+ * O(1) per call, O(k) space for k keys in flight.
+ */
+function makeSingleFlight() {
+  const inflight = new Map();
+  return function singleFlight(key, run) {
+    const pending = inflight.get(key);
+    if (pending) return pending;
+    const work = Promise.resolve()
+      .then(run)
+      .finally(() => inflight.delete(key));
+    inflight.set(key, work);
+    return work;
+  };
+}
+
+const BODY_READERS = ["text", "json", "arrayBuffer"];
+
+/**
+ * fetch() whose deadline covers the headers AND the body read: `res.text()` / `res.json()` /
+ * `res.arrayBuffer()` reject with "<label> <ms>ms" once `ms` has passed since the request started.
+ * The timer is cleared when a body read settles; a body that is never read is aborted at the
+ * deadline, which frees the connection. Never retries.
+ *
+ * `fetchImpl` defaults to the global fetch (tests inject a stub). Without AbortController/setTimeout
+ * (QuickJS/Hermes) it falls back to withTimeout on the headers only.
+ * O(1) extra time and space per request.
+ */
+function fetchWithDeadline(url, init, ms, fetchImpl, label) {
+  const fn = fetchImpl || fetch;
+  const name = label || "Fetch";
+  if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
+    return withTimeout(fn(url, init), ms, name);
+  }
+  const controller = new AbortController();
+  let timer = null;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timer = null;
+      controller.abort();
+      reject(new Error(name + " " + ms + "ms"));
+    }, ms);
+  });
+  deadline.catch(() => {});
+  const stop = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const opts = Object.assign({}, init || {}, { signal: controller.signal });
+  return Promise.race([Promise.resolve().then(() => fn(url, opts)), deadline]).then(
+    (res) => {
+      if (!res || typeof res !== "object") {
+        stop();
+        return res;
+      }
+      for (const key of BODY_READERS) {
+        if (typeof res[key] !== "function") continue;
+        const read = res[key].bind(res);
+        res[key] = () =>
+          Promise.race([read(), deadline]).then(
+            (v) => (stop(), v),
+            (err) => {
+              stop();
+              throw err;
+            }
+          );
+      }
+      return res;
+    },
+    (err) => {
+      stop();
+      throw err;
+    }
+  );
+}
+
 module.exports = {
   QUALITY_ORDER,
   qualityRank,
+  qualityFromResolution,
   sortByQuality,
   withTimeout,
   fetchWithTimeout,
+  fetchWithDeadline,
+  makeSingleFlight,
   TtlCache,
   normalizeMediaType,
   safeSleep,

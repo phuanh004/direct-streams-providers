@@ -225,6 +225,14 @@ var require_provider_utils = __commonJS({
       }
       return -2;
     }
+    function qualityFromResolution(width, height) {
+      const byHeight = (h) => h >= 2e3 ? 2160 : h >= 1300 ? 1440 : h >= 1e3 ? 1080 : h >= 700 ? 720 : h >= 460 ? 480 : h ? 360 : 0;
+      const byWidth = (w) => w >= 3200 ? 2160 : w >= 2400 ? 1440 : w >= 1700 ? 1080 : w >= 1100 ? 720 : w >= 800 ? 480 : w ? 360 : 0;
+      const p = Math.max(byHeight(height || 0), byWidth(width || 0));
+      if (!p)
+        return null;
+      return p === 2160 ? "4K" : p + "p";
+    }
     function sortByQuality2(streams) {
       return streams.sort((a, b) => qualityRank(b.quality) - qualityRank(a.quality));
     }
@@ -341,12 +349,77 @@ var require_provider_utils = __commonJS({
         return this.map.size;
       }
     };
+    function makeSingleFlight() {
+      const inflight = /* @__PURE__ */ new Map();
+      return function singleFlight(key, run) {
+        const pending = inflight.get(key);
+        if (pending)
+          return pending;
+        const work = Promise.resolve().then(run).finally(() => inflight.delete(key));
+        inflight.set(key, work);
+        return work;
+      };
+    }
+    var BODY_READERS = ["text", "json", "arrayBuffer"];
+    function fetchWithDeadline(url, init, ms, fetchImpl, label) {
+      const fn = fetchImpl || fetch;
+      const name = label || "Fetch";
+      if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
+        return withTimeout2(fn(url, init), ms, name);
+      }
+      const controller = new AbortController();
+      let timer = null;
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timer = null;
+          controller.abort();
+          reject(new Error(name + " " + ms + "ms"));
+        }, ms);
+      });
+      deadline.catch(() => {
+      });
+      const stop = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const opts = Object.assign({}, init || {}, { signal: controller.signal });
+      return Promise.race([Promise.resolve().then(() => fn(url, opts)), deadline]).then(
+        (res) => {
+          if (!res || typeof res !== "object") {
+            stop();
+            return res;
+          }
+          for (const key of BODY_READERS) {
+            if (typeof res[key] !== "function")
+              continue;
+            const read = res[key].bind(res);
+            res[key] = () => Promise.race([read(), deadline]).then(
+              (v) => (stop(), v),
+              (err) => {
+                stop();
+                throw err;
+              }
+            );
+          }
+          return res;
+        },
+        (err) => {
+          stop();
+          throw err;
+        }
+      );
+    }
     module2.exports = {
       QUALITY_ORDER,
       qualityRank,
+      qualityFromResolution,
       sortByQuality: sortByQuality2,
       withTimeout: withTimeout2,
       fetchWithTimeout: fetchWithTimeout2,
+      fetchWithDeadline,
+      makeSingleFlight,
       TtlCache: TtlCache2,
       normalizeMediaType: normalizeMediaType2,
       safeSleep,

@@ -246,7 +246,7 @@ When running the `flystream` scraper in Nuvio TV:
 # 1. Check add-on manifest
 curl -s http://127.0.0.1:7070/manifest.json
 
-# 2. Check LAN-only companion health, uptime, budgets & SessionRecovery state (cookie names/expiry only)
+# 2. Check LAN-only companion health: uptime, budgets, SessionRecovery state (cookie names/expiry only), niche strategy + budgets
 curl -s http://127.0.0.1:7070/companion/health
 
 # 3. Check active session cookies

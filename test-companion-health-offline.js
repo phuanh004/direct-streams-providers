@@ -53,8 +53,10 @@ const stub = (rel, exp) => {
   assert.strictEqual(body.browser.cookies.length, 2);
   assert.strictEqual(body.browser.cookies[1].expired, true);
   assert(!("value" in body.browser.cookies[0]), "cookie value must never be exposed");
+  assert(body.niche && body.niche.strategy === "hybrid", "niche strategy exposed in /companion/health");
+  assert(body.niche.budgets && body.niche.budgets.NetPlayz && body.niche.budgets.SweetFox, "niche budgets exposed");
   delete global.challengeBrowser;
-  console.log("✓ /companion/health: LAN-only, cookie names/expiry only, budgets + recovery");
+  console.log("✓ /companion/health: LAN-only, cookie names/expiry only, budgets + recovery + niche");
 
   // 2. 7Movies fetch7MoviesDownloadsFallback resolves <=3 picks concurrently on Node (< 2x delay, not 3x).
   delete require.cache[require.resolve("./src/7movies/index")];

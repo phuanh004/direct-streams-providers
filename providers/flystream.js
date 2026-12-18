@@ -62,6 +62,14 @@ var require_provider_utils = __commonJS({
       }
       return -2;
     }
+    function qualityFromResolution(width, height) {
+      const byHeight = (h) => h >= 2e3 ? 2160 : h >= 1300 ? 1440 : h >= 1e3 ? 1080 : h >= 700 ? 720 : h >= 460 ? 480 : h ? 360 : 0;
+      const byWidth = (w) => w >= 3200 ? 2160 : w >= 2400 ? 1440 : w >= 1700 ? 1080 : w >= 1100 ? 720 : w >= 800 ? 480 : w ? 360 : 0;
+      const p = Math.max(byHeight(height || 0), byWidth(width || 0));
+      if (!p)
+        return null;
+      return p === 2160 ? "4K" : p + "p";
+    }
     function sortByQuality2(streams) {
       return streams.sort((a, b) => qualityRank(b.quality) - qualityRank(a.quality));
     }
@@ -178,12 +186,77 @@ var require_provider_utils = __commonJS({
         return this.map.size;
       }
     };
+    function makeSingleFlight() {
+      const inflight2 = /* @__PURE__ */ new Map();
+      return function singleFlight(key, run) {
+        const pending = inflight2.get(key);
+        if (pending)
+          return pending;
+        const work = Promise.resolve().then(run).finally(() => inflight2.delete(key));
+        inflight2.set(key, work);
+        return work;
+      };
+    }
+    var BODY_READERS = ["text", "json", "arrayBuffer"];
+    function fetchWithDeadline(url, init, ms, fetchImpl, label) {
+      const fn = fetchImpl || fetch;
+      const name = label || "Fetch";
+      if (typeof AbortController !== "function" || typeof setTimeout !== "function") {
+        return withTimeout2(fn(url, init), ms, name);
+      }
+      const controller = new AbortController();
+      let timer = null;
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timer = null;
+          controller.abort();
+          reject(new Error(name + " " + ms + "ms"));
+        }, ms);
+      });
+      deadline.catch(() => {
+      });
+      const stop = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const opts = Object.assign({}, init || {}, { signal: controller.signal });
+      return Promise.race([Promise.resolve().then(() => fn(url, opts)), deadline]).then(
+        (res) => {
+          if (!res || typeof res !== "object") {
+            stop();
+            return res;
+          }
+          for (const key of BODY_READERS) {
+            if (typeof res[key] !== "function")
+              continue;
+            const read = res[key].bind(res);
+            res[key] = () => Promise.race([read(), deadline]).then(
+              (v) => (stop(), v),
+              (err) => {
+                stop();
+                throw err;
+              }
+            );
+          }
+          return res;
+        },
+        (err) => {
+          stop();
+          throw err;
+        }
+      );
+    }
     module2.exports = {
       QUALITY_ORDER,
       qualityRank,
+      qualityFromResolution,
       sortByQuality: sortByQuality2,
       withTimeout: withTimeout2,
       fetchWithTimeout,
+      fetchWithDeadline,
+      makeSingleFlight,
       TtlCache: TtlCache2,
       normalizeMediaType,
       safeSleep,
@@ -804,7 +877,7 @@ var require_hls_variant_playlist = __commonJS({
 // src/flystream/flystream-hls-variant-expansion.js
 var require_flystream_hls_variant_expansion = __commonJS({
   "src/flystream/flystream-hls-variant-expansion.js"(exports2, module2) {
-    var { withTimeout: withTimeout2 } = require_provider_utils();
+    var { withTimeout: withTimeout2, qualityFromResolution } = require_provider_utils();
     var { UpstreamCooldown, makeConcurrencyLimiter } = require_upstream_rate_limit();
     var { FLYSTREAM_LOG: FLYSTREAM_LOG2 } = require_flystream_log_messages();
     var { parseMasterPlaylist } = require_hls_master_playlist_parser();
@@ -848,14 +921,6 @@ var require_flystream_hls_variant_expansion = __commonJS({
       if (count === 0)
         return null;
       return count + ":" + (h1 >>> 0).toString(16) + ":" + (h2 >>> 0).toString(16);
-    }
-    function qualityFromResolution(width, height) {
-      const byHeight = (h) => h >= 2e3 ? 2160 : h >= 1300 ? 1440 : h >= 1e3 ? 1080 : h >= 700 ? 720 : h >= 460 ? 480 : h ? 360 : 0;
-      const byWidth = (w) => w >= 3200 ? 2160 : w >= 2400 ? 1440 : w >= 1700 ? 1080 : w >= 1100 ? 720 : w >= 800 ? 480 : w ? 360 : 0;
-      const p = Math.max(byHeight(height || 0), byWidth(width || 0));
-      if (!p)
-        return null;
-      return p === 2160 ? "4K" : p + "p";
     }
     function namePrefix(name) {
       const i = name.lastIndexOf(" - ");
