@@ -6,7 +6,7 @@
 
 A high-performance, low-memory direct video streaming suite that provides fast, account-free streams for **Nuvio**, **WuPlay**, and **Stremio**.
 
-Currently includes **7movies.ac**, **movy.sx** and **flystream.net**. All scrapers resolve direct MP4 and HLS streams (up to 4K / 2160p) complete with localized subtitle tracks and ExoPlayer native header forwarding.
+Currently includes **7movies.ac**, **movy.sx**, and **flystream.net** as major providers, plus **NetPlayz** (`netplayz.icu`) in a low-priority niche tier on the Stremio/WuPlay server. All scrapers resolve direct MP4 and HLS streams (up to 4K / 2160p) complete with localized subtitle tracks and ExoPlayer native header forwarding.
 
 ---
 
@@ -37,6 +37,15 @@ Tested and verified live on **onn. 4K Plus Streaming (Android TV)** running Nuvi
 - **7Movies** — resolves 7movies.ac's VidLink upstream (direct MP4/HLS, 360p–4K, with captions) and automatically falls back to 7movies.ac's `/api/downloads` direct MKV/MP4 resolver for titles VidLink lacks (e.g. Raya and the Last Dragon).
 - **Movy** — resolves movy.sx's stream API (api.wecollege.net). Custom seed handshake ("mvm1") decrypted using 100% pure ECMAScript byte codecs (QuickJS/Hermes safe). Direct HLS up to 2160p (4K) with subtitle tracks. Asks the site's 13 original-audio servers in the site's order (Miami + Boise first, then a sliding window of 3), so titles only the fallback servers carry (e.g. Reno 900p) are found too. See [Movy server fallback](docs/movy-server-fallback.md).
 - **FlyStream** — resolves flystream.net's JSON stream API (`/api/streams`), ported from the hostreamio Dart `FlyStreamScraper`: title/year/IMDb looked up from the TMDB id, one row per HLS quality plus an **Auto** row (sources tagged `S1`, `S2`, …), with the challenge-browser session cookies forwarded to ExoPlayer (`reauth=session`). Needs the self-hosted companion (a Raspberry Pi or any Linux box running `server.js`). See [FlyStream Companion Guide](docs/flystream-companion.md).
+
+### Niche Tier (Stremio / WuPlay Server)
+
+Niche providers live under `src/stremio/` (server/Workers only, not Nuvio client plugins) and always rank **after** major providers (`Movy`, `7Movies`, `FlyStream`), with any `VidQueen` rows ranked last of all. By default (`NICHE_STRATEGY=hybrid`), the router fetches TMDB metadata in parallel with majors (0 added latency) to launch matched niche sources immediately, and falls back sequentially only when majors are weak, bounded by per-source `ActionBudget` caps (`NICHE_BUDGET_HOURLY=30`, `NICHE_BUDGET_DAILY=100`).
+
+- **NetPlayz** (`src/stremio/netplayz-client.js`, `src/stremio/niche-providers.js`) — live pure-HTTP extractor with two browser-free backends:
+  - **Bongx** (`h5-api.aoneroom.com` + `hub.netplayz.top?route=bongx4`): direct MP4 streams up to 4K/1080p + multilingual captions for stand-up specials, movies, and TV shows.
+  - **Blue VN** (`hub.netplayz.top?route=blue` → `freetube.com.mx` → `moviking.ayama.fun` → `cdn.kaxate.fun`): direct HLS + subtitles for Vietnamese titles (`originalLanguage === "vi"`).
+- **SweetFox** (`sweetfox.st`) — audited and kept as a safe no-op stub (hosts no media directly; upstream servers are Turnstile-gated, HTTP 403-refused + PoW, binary-VM obfuscated, Cloudflare 403-blocked, or duplicate `7Movies`).
 
 ## ✨ Features & Engineering Optimizations
 
@@ -176,7 +185,7 @@ npm run test:offline
 npm test
 ```
 
-`test:offline` runs `test-offline-units.js`, `test-router-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js` and `test-movy-offline.js`.
+`test:offline` runs all 13 offline suites (`test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, and `test-niche-tier-offline.js`).
 
 ### Test Suite Output
 The test runner queries live movie and TV show titles, verifying resolution, subtitle counts, and `behaviorHints` structure:

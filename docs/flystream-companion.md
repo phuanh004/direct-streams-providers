@@ -246,10 +246,13 @@ When running the `flystream` scraper in Nuvio TV:
 # 1. Check add-on manifest
 curl -s http://127.0.0.1:7070/manifest.json
 
-# 2. Check active session cookies
+# 2. Check LAN-only companion health, uptime, budgets & SessionRecovery state (cookie names/expiry only)
+curl -s http://127.0.0.1:7070/companion/health
+
+# 3. Check active session cookies
 curl -s http://127.0.0.1:7070/companion/flystream/cookies
 
-# 3. Resolve streams for a movie (e.g. The Matrix TMDB ID 603)
+# 4. Resolve streams for a movie (e.g. The Matrix TMDB ID 603)
 curl -s "http://127.0.0.1:7070/companion/flystream?tmdbId=603&type=movie"
 ```
 
