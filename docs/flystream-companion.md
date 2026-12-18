@@ -274,6 +274,15 @@ To monitor ExoPlayer on your Android TV device:
 adb logcat | grep -iE 'ExoPlayer|com.nuvio.tv|flystream'
 ```
 
+The default log buffer only holds a few minutes of output. To keep a whole buffering episode, enlarge it first, then filter for HTTP failures:
+
+```bash
+adb logcat -G 16M
+adb logcat -d -v time | grep -E 'PlayerDebug|Response code: (429|403|5[0-9]{2})'
+```
+
+`Response code: 429` on a `flystream.net/source-hls/.../index.m3u8` URL means FlyStream is rate-limiting your network's IP (see §8). A 5xx from a `*.flystream.date` host is FlyStream's video server; the player retries those once.
+
 ---
 
 ## 8. Stream Rows and HLS Variants
@@ -303,6 +312,18 @@ GET /hls/flystream/auto.m3u8?v=<playlist>&b=<bw>&r=<WxH>&v=...
 ```
 
 This route is LAN-only, makes zero upstream requests, estimates `BANDWIDTH` / `RESOLUTION` per quality class, and validates every `v` against `FLYSTREAM_INDEX_RE` (digits-only `b`/`r`, no CR/LF). Under `/stremio/`, the row points at the HTTPS listener with `?stremio=1`, which rewrites each variant entry through `/hls/flystream/media.m3u8` so Stremio's proxy never hits `.tsnull`. Code: `src/shared/hls-variant-playlist.js`, `src/flystream/flystream-hls-variant-expansion.js`; test: `test-flystream-auto-row-offline.js`.
+
+### Playlist fetches and the 429 cooldown
+
+FlyStream rate-limits per public IP, and the companion and the TV usually share one (same NAT, no global IPv6). Every playlist the companion fetches to split a title counts against the TV's own playback. Media3 does not fall back to another stream on a 429; it retries the same playlist with 0 to 5 s backoff, so extra requests turn into buffering and finally `All streams exhausted`. Splitting therefore keeps its upstream traffic to a minimum:
+
+- **One fetch per source.** The `/stream` answer waits at most `MAX_SPLIT_MS` (4.5 s) for the playlists. Downloads still running carry on up to `LATE_SPLIT_MS` (12 s); when they land, the rows (including a late **Auto** row) are rebuilt from those same bodies and the cache entry is refreshed (`late Auto synthesis cached` in the log). Nothing is fetched twice.
+- **At most 12 downloads in flight**, enough for every title seen so far.
+- **429 cooldown.** A 429 on any playlist stops all playlist fetches, for every title, for max(10 min, `Retry-After`). Downloads already queued in that batch are not sent. Rows during the cooldown come back unsplit (`playlist split skipped (429 cooldown)`). The first 429 is logged once, without the URL: `playlist fetch got 429 (Retry-After: …); no playlist fetches for 600s`.
+
+Unsplit rows keep the normal 10-minute cache TTL. A shorter TTL would only send more API lookups to the same rate-limited site during the cooldown.
+
+Code: `src/flystream/flystream-hls-variant-expansion.js`, `src/shared/upstream-rate-limit.js` (`UpstreamCooldown`, `parseRetryAfterMs`, `makeConcurrencyLimiter`; reusable by other providers), log text in `src/flystream/flystream-log-messages.js`. Tests: `test-flystream-expansion-politeness-offline.js`, `test-upstream-rate-limit-offline.js`.
 
 ## 9. Stable Address
 
@@ -348,6 +369,8 @@ Seen 2026-12-08: after days of uptime, every in-page API call from the kept `rob
 ### Hard caps (`src/host/action-budget.js`)
 
 These are ported from the assistant repo's `ActionBudget`. They limit how much damage a bug or retry storm can do; they are not stealth. A request over a cap is **refused, never queued or retried**.
+
+Playlist splitting is not budgeted here; it has its own 429 cooldown (§8, *Playlist fetches and the 429 cooldown*).
 
 The defaults are sized from the Pi's journal for 2026-11-28 to 12-10: busiest hour 19 lookups, busiest day 23, typical day 7 to 18. The lookup hourly cap is 60 because Stremio looks a title up as soon as its detail page opens, before anything plays, so browsing many movie pages counts. Ordinary catalog and search browsing never counts: the add-on has no catalogs.
 

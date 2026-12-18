@@ -67,7 +67,9 @@ Niche providers live under `src/stremio/` (server/Workers only, not Nuvio client
   ```
 
 ### 2. Rate-Limit Resilience (HTTP 429 & HTTP 492)
-- 7Movies: `fetchWithRetry` with exponential backoff and jitter for upstream rate limits (`HTTP 429`, Cloudflare/Fastly `HTTP 492`), honouring `Retry-After`.
+- 7Movies: `fetchWithRetry` with exponential backoff and jitter for upstream rate limits (`HTTP 429`, Cloudflare/Fastly `HTTP 492`), honouring `Retry-After` (seconds or HTTP-date).
+- FlyStream: HLS splitting fetches each source playlist once (a late fill reuses the same downloads), and a `429` pauses all playlist fetches for max(10 min, `Retry-After`). See [docs/flystream-companion.md §8](docs/flystream-companion.md#playlist-fetches-and-the-429-cooldown).
+- Shared building blocks live in `src/shared/upstream-rate-limit.js`: `UpstreamCooldown` (subclass it to change which statuses count or how long to wait), `parseRetryAfterMs` and `makeConcurrencyLimiter`.
 - Movy: one attempt per server, like the site itself; a `429` on `/seed` asks no server and a `429` from a server stops the fallback. Both are cached for 30 s so players' retries do not hammer the API.
 
 ### 2b. Bounded Lookups
@@ -185,7 +187,7 @@ npm run test:offline
 npm test
 ```
 
-`test:offline` runs all 13 offline suites (`test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, and `test-niche-tier-offline.js`).
+`test:offline` runs all 15 offline suites (`test-offline-units.js`, `test-router-offline.js`, `test-id-resolver-offline.js`, `test-flystream.js`, `test-challenge-browser-offline.js`, `test-movy-offline.js`, `test-quickjs-sandbox-offline.js`, `test-stremio-hls-offline.js`, `test-flystream-session-recovery-offline.js`, `test-flystream-action-budget-offline.js`, `test-flystream-auto-row-offline.js`, `test-companion-health-offline.js`, `test-niche-tier-offline.js`, `test-flystream-expansion-politeness-offline.js`, and `test-upstream-rate-limit-offline.js`).
 
 ### Test Suite Output
 The test runner queries live movie and TV show titles, verifying resolution, subtitle counts, and `behaviorHints` structure:
