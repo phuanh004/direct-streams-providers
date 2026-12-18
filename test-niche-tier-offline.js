@@ -20,8 +20,13 @@ const {
 const {
   formatNicheStream,
   parseSweetFoxUhdIndex,
+  getSweetFoxStreams,
   getNetPlayzStreams,
 } = require("./src/stremio/niche-providers");
+const {
+  parseQualityFromResolution,
+  mapPunkflixStream,
+} = require("./src/stremio/sweetfox-client");
 const {
   xorHex,
   xorDecode,
@@ -407,6 +412,137 @@ const { PROVIDERS, resolveTieredProviders } = require("./src/stremio/router");
     assert.strictEqual(hybridRes[2].name, "[Niche] NetPlayz - 1080p", "niche ranked after majors");
     assert.strictEqual(seenMeta && seenMeta.title, "Jimmy O. Yang: Good Deal", "resolved meta passed to niche provider");
     console.log("✓ End-to-end mocked NetPlayz (Bongx + Blue VN) and parallel hybrid fetchMeta verified");
+
+    // Failure logging: warns on upstream error / HTTP failure, stays quiet on empty catalog miss.
+    const npWarns = [];
+    const origNpWarn = console.warn;
+    console.warn = (...a) => npWarns.push(a.join(" "));
+    try {
+      await getNetPlayzStreams(
+        "777001",
+        "movie",
+        1,
+        1,
+        { title: "Missing Film", originalLanguage: "en", year: 2024 },
+        { fetchImpl: async () => mkRes({ data: { items: [] } }), bypassCache: true }
+      );
+      assert.strictEqual(npWarns.length, 0, "genuine catalog miss must not warn");
+
+      await getNetPlayzStreams(
+        "777002",
+        "movie",
+        1,
+        1,
+        { title: "Broken Film", originalLanguage: "en", year: 2024 },
+        { fetchImpl: async () => mkRes("", false, 502), bypassCache: true }
+      );
+      assert(npWarns.some((w) => w.includes("Bongx search failed")), "warns when Bongx search fails");
+
+      npWarns.length = 0;
+      await getNetPlayzStreams(
+        "777003",
+        "movie",
+        1,
+        1,
+        { title: "Hub Down", originalLanguage: "en", year: 2024 },
+        {
+          fetchImpl: async (u) => {
+            if (u.includes("subject/search")) {
+              return mkRes({
+                data: { items: [{ subjectId: "1", detailPath: "hub-down", title: "Hub Down", subjectType: 1, releaseDate: "2024-01-01" }] },
+              });
+            }
+            return mkRes("", false, 503);
+          },
+          bypassCache: true,
+        }
+      );
+      assert(npWarns.some((w) => w.includes("Bongx hub failed")), "warns when all Bongx hub hosts fail");
+    } finally {
+      console.warn = origNpWarn;
+    }
+    console.log("✓ NetPlayz failure logging verified (warns on failure, quiet on catalog miss)");
+
+    // 10. SweetFox pure-HTTP Punkflix adapter (4K movie, TV episode, 403 fail-fast + cache, 404 quiet miss)
+    assert.strictEqual(parseQualityFromResolution({ resolution: "3840x1600" }), "4K");
+    assert.strictEqual(parseQualityFromResolution({ resolution: "1920x1080" }), "1080p");
+    assert.strictEqual(parseQualityFromResolution({ resolution: "1280x720" }), "720p");
+    assert.strictEqual(parseQualityFromResolution({}), "Auto");
+
+    const sfMovie = await getSweetFoxStreams(
+      "671",
+      "movie",
+      1,
+      1,
+      null,
+      {
+        bypassCache: true,
+        fetchImpl: async (u) => {
+          assert(u === "https://punkflix.net/movie/671.json", "unexpected URL: " + u);
+          return mkRes({
+            title: "Harry Potter and the Philosopher's Stone",
+            quality: { resolution: "3840x1600", hdr: "SDR" },
+            stream: { hls: "https://media.punkflix.net/s/abc/index.m3u8?t=1&s=2" },
+            subtitles: [{ language: "eng", title: "English-SRT", url: "https://media.punkflix.net/sub.vtt" }],
+          });
+        },
+      }
+    );
+    assert.strictEqual(sfMovie.length, 1);
+    assert.strictEqual(sfMovie[0].name, "[Niche] SweetFox (Punkflix) - 4K");
+    assert.strictEqual(sfMovie[0].quality, "4K");
+    assert.strictEqual(sfMovie[0].headers.Referer, "https://player.vidqueen.st/");
+    assert.strictEqual(sfMovie[0].headers.Origin, "https://player.vidqueen.st");
+    assert.strictEqual(sfMovie[0].subtitles.length, 1);
+    assert.strictEqual(isVidQueenStream(sfMovie[0]), false, "Punkflix row must stay in normal niche tier, not VidQueen-last");
+
+    const sfTv = mapPunkflixStream(
+      {
+        series: "Breaking Bad",
+        quality: { resolution: "1920x1080", hdr: "HDR10" },
+        stream: { hls: "https://media.punkflix.net/s/tv/index.m3u8" },
+        subtitles: [],
+      },
+      "tv",
+      1,
+      1
+    );
+    assert.strictEqual(sfTv.quality, "1080p");
+    assert.strictEqual(sfTv.title, "Breaking Bad S01E01 HDR10");
+
+    // 403 fail-fast: 1 fetch only, cached for subsequent call, concise warning logged
+    let sf403Calls = 0;
+    const sfWarns = [];
+    const origSfWarn = console.warn;
+    console.warn = (...a) => sfWarns.push(a.join(" "));
+    try {
+      const fetch403 = async () => {
+        sf403Calls++;
+        return mkRes("Forbidden", false, 403);
+      };
+      assert.deepStrictEqual(await getSweetFoxStreams("568160", "movie", 1, 1, null, { fetchImpl: fetch403 }), []);
+      assert.deepStrictEqual(await getSweetFoxStreams("568160", "movie", 1, 1, null, { fetchImpl: fetch403 }), []);
+      assert.strictEqual(sf403Calls, 1, "403 must fail fast and cache with zero retries");
+      assert(sfWarns.some((w) => w.includes("HTTP 403")), "warns once on Punkflix 403");
+
+      // 404 miss: quiet (no warn spam)
+      sfWarns.length = 0;
+      let sf404Calls = 0;
+      assert.deepStrictEqual(
+        await getSweetFoxStreams("980477", "movie", 1, 1, null, {
+          fetchImpl: async () => {
+            sf404Calls++;
+            return mkRes("not found", false, 404);
+          },
+        }),
+        []
+      );
+      assert.strictEqual(sf404Calls, 1);
+      assert.strictEqual(sfWarns.length, 0, "404 miss must stay quiet");
+    } finally {
+      console.warn = origSfWarn;
+    }
+    console.log("✓ SweetFox Punkflix adapter verified (4K movie, TV, 403 fail-fast + cache, 404 quiet)");
   }
 
   console.log("\n🎉 Niche sources tier offline tests passed\n");

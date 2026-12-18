@@ -53,6 +53,7 @@ const BONGX_TOKENS = [
 
 const META_TTL_MS = 6 * 60 * 60 * 1000;
 const META_MISS_TTL_MS = 5 * 60 * 1000;
+const META_ERR_TTL_MS = 30 * 1000;
 const STREAM_TTL_MS = 5 * 60 * 1000;
 const STREAM_MISS_TTL_MS = 45 * 1000;
 
@@ -160,20 +161,28 @@ async function fetchNicheMetadata(tmdbId, normType, opts = {}) {
     if (hit) return hit;
   }
   let meta = {};
+  let errored = false;
   try {
     const url = `${TMDB_PROXY}/${type}/${encodeURIComponent(tmdbId)}?append_to_response=external_ids,keywords`;
     const res = await fetchTimed(
       url,
       { headers: { "User-Agent": BROWSER_UA, Accept: "application/json" } },
-      opts.timeoutMs || 1500,
+      opts.timeoutMs || 2500,
       opts.fetchImpl
     );
-    if (res && res.ok) meta = pickRichTmdbMetadata(await res.json(), type);
+    if (res && res.ok) {
+      meta = pickRichTmdbMetadata(await res.json(), type);
+    } else if (res && res.status !== 404) {
+      errored = true;
+      console.warn(`[NetPlayz] metadata HTTP ${res.status} for ${key}`);
+    }
   } catch (err) {
-    // Best-effort metadata lookup: fall back cleanly to empty meta.
+    errored = true;
+    console.warn(`[NetPlayz] metadata failed for ${key}: ${err && err.message ? err.message : err}`);
   }
   if (!opts.bypassCache) {
-    metaCache.set(key, meta, meta.title ? META_TTL_MS : META_MISS_TTL_MS);
+    const ttl = meta.title ? META_TTL_MS : errored ? META_ERR_TTL_MS : META_MISS_TTL_MS;
+    metaCache.set(key, meta, ttl);
   }
   return meta;
 }
@@ -267,6 +276,7 @@ async function fetchNetPlayzBongx(meta, normType, season, episode, opts = {}) {
   const fetchImpl = opts.fetchImpl;
   const startTok = Math.floor(Math.random() * BONGX_TOKENS.length);
   let searchItems = null;
+  let searchErr = "";
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const auth = BONGX_TOKENS[(startTok + attempt) % BONGX_TOKENS.length];
@@ -289,12 +299,20 @@ async function fetchNetPlayzBongx(meta, normType, season, episode, opts = {}) {
       if (res && res.ok) {
         const j = await res.json();
         searchItems = j && j.data && Array.isArray(j.data.items) ? j.data.items : [];
+        searchErr = "";
         break;
       }
+      searchErr = res ? `HTTP ${res.status}` : "empty response";
       if (!res || (res.status !== 401 && res.status !== 403)) break;
     } catch (err) {
+      searchErr = err && err.message ? err.message : String(err);
       break;
     }
+  }
+
+  if (searchItems === null) {
+    console.warn(`[NetPlayz] Bongx search failed for "${keyword}": ${searchErr || "unknown"}`);
+    return [];
   }
 
   const match = pickBestBongxMatch(searchItems, meta, normType, season);
@@ -308,6 +326,7 @@ async function fetchNetPlayzBongx(meta, normType, season, episode, opts = {}) {
   const qs = `/?route=bongx4&id=${encId}&index=${idx}&s=${s}&e=${e}&mediaType=${normType}&url=${encUrl}&b=3`;
 
   let decoded = null;
+  let hubErr = "";
   for (const host of opts.hubHosts || HUB_HOSTS) {
     try {
       const res = await fetchTimed(
@@ -322,20 +341,30 @@ async function fetchNetPlayzBongx(meta, normType, season, episode, opts = {}) {
         opts.hubTimeoutMs || 4000,
         fetchImpl
       );
-      if (!res || !res.ok) continue;
+      if (!res || !res.ok) {
+        hubErr = res ? `${host} HTTP ${res.status}` : `${host} empty`;
+        continue;
+      }
       const txt = (await res.text()).trim();
-      if (!txt || txt.startsWith("<") || txt.startsWith('"')) continue;
+      if (!txt || txt.startsWith("<") || txt.startsWith('"')) {
+        hubErr = `${host} non-payload`;
+        continue;
+      }
       const parsed = JSON.parse(Buffer.from(txt, "base64").toString("utf8"));
       if (parsed && Array.isArray(parsed.sources) && parsed.sources.length) {
         decoded = parsed;
         break;
       }
+      hubErr = `${host} empty sources`;
     } catch (err) {
-      // Try next fallback host.
+      hubErr = `${host} ${err && err.message ? err.message : err}`;
     }
   }
 
-  if (!decoded) return [];
+  if (!decoded) {
+    console.warn(`[NetPlayz] Bongx hub failed for "${keyword}" (${match.subjectId}): ${hubErr || "no sources"}`);
+    return [];
+  }
 
   let subtitles = [];
   if (decoded.streamDataId) {
@@ -476,6 +505,7 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
 
   const fetchImpl = opts.fetchImpl;
   let items = null;
+  let blueHubErr = "";
   for (const host of opts.hubHosts || HUB_HOSTS) {
     try {
       const res = await fetchTimed(
@@ -490,20 +520,31 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
         opts.hubTimeoutMs || 3000,
         fetchImpl
       );
-      if (!res || !res.ok) continue;
+      if (!res || !res.ok) {
+        blueHubErr = res ? `${host} HTTP ${res.status}` : `${host} empty`;
+        continue;
+      }
       const txt = (await res.text()).trim();
-      if (!txt || txt.startsWith("<") || txt.startsWith('"')) continue;
+      if (!txt || txt.startsWith("<") || txt.startsWith('"')) {
+        blueHubErr = `${host} non-payload`;
+        continue;
+      }
       const parsed = JSON.parse(Buffer.from(txt, "base64").toString("utf8"));
       if (Array.isArray(parsed)) {
         items = parsed;
         break;
       }
+      blueHubErr = `${host} invalid json`;
     } catch (err) {
-      // Try next host.
+      blueHubErr = `${host} ${err && err.message ? err.message : err}`;
     }
   }
 
-  if (!items || !items.length) return [];
+  if (items === null) {
+    console.warn(`[NetPlayz] Blue VN hub failed for "${searchTitle}": ${blueHubErr || "unknown"}`);
+    return [];
+  }
+  if (!items.length) return [];
   const targets = [normalizeTitle(meta.originalTitle), normalizeTitle(meta.title)].filter(Boolean);
   const hit = items.find(
     (it) =>
@@ -517,7 +558,10 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
 
   let pageUrl = `https://freetube.com.mx/xem-phim/${hit.id}`;
   let pageHtml = await workerProxiedGet(pageUrl, "https://freetube.com.mx", opts);
-  if (!pageHtml) return [];
+  if (!pageHtml) {
+    console.warn(`[NetPlayz] Blue VN failed at page fetch for "${searchTitle}" (${hit.id})`);
+    return [];
+  }
 
   if (normType === "tv") {
     const epNum = Number(episode || 1);
@@ -530,7 +574,10 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
     if (!epHit) return [];
     pageUrl = epHit[1].startsWith("http") ? epHit[1] : `https://freetube.com.mx${epHit[1]}`;
     pageHtml = await workerProxiedGet(pageUrl, "https://freetube.com.mx", opts);
-    if (!pageHtml) return [];
+    if (!pageHtml) {
+      console.warn(`[NetPlayz] Blue VN failed at episode page fetch for "${searchTitle}" ep ${epNum}`);
+      return [];
+    }
   } else if (meta.year) {
     const titleM = /<title>([^<]+)<\/title>/i.exec(pageHtml);
     const pageYear = titleM && /\b(19\d{2}|20\d{2})\b/.exec(titleM[1]);
@@ -540,7 +587,10 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   const iframeM =
     /id=["']iframeStream["'][^>]*src=["']([^"']+)["']/i.exec(pageHtml) ||
     /src=["']([^"']+)["'][^>]*id=["']iframeStream["']/i.exec(pageHtml);
-  if (!iframeM) return [];
+  if (!iframeM) {
+    console.warn(`[NetPlayz] Blue VN failed at iframe lookup for "${searchTitle}" (${hit.id})`);
+    return [];
+  }
   const embedUrl = iframeM[1].replace(/&amp;/g, "&");
   if (!embedUrl || embedUrl.includes("embed3rd")) return [];
 
@@ -555,9 +605,13 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
   const embHtml = await workerProxiedGet(embedUrl, embedUrl, opts);
   const vidM = /var\s+videoId\s*=\s*["']([^"']+)["']/.exec(embHtml);
   const videoId = vidM ? vidM[1] : "";
-  if (!videoId) return [];
+  if (!videoId) {
+    console.warn(`[NetPlayz] Blue VN failed at embed videoId for "${searchTitle}" (${hit.id})`);
+    return [];
+  }
 
   let tokens = "";
+  let formErr = "";
   for (const proxy of opts.formProxyHosts || FORM_PROXY_HOSTS) {
     try {
       const fd = new FormData();
@@ -578,12 +632,18 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
       if (res && res.ok) {
         tokens = (await res.text()).trim();
         if (tokens.includes("token1=")) break;
+        formErr = `${proxy} missing token1`;
+      } else {
+        formErr = res ? `${proxy} HTTP ${res.status}` : `${proxy} empty`;
       }
     } catch (err) {
-      // Try next form proxy host.
+      formErr = `${proxy} ${err && err.message ? err.message : err}`;
     }
   }
-  if (!tokens) return [];
+  if (!tokens || !tokens.includes("token1=")) {
+    console.warn(`[NetPlayz] Blue VN failed at moviking tokens for "${searchTitle}": ${formErr || "empty"}`);
+    return [];
+  }
 
   const streamHtml = await workerProxiedGet(
     `https://cdn.kaxate.fun/streaming?id=${encodeURIComponent(videoId)}&subId=&web=freetube.com.mx&${tokens}&cdn=https://cdn.kaxate.fun&lang=en`,
@@ -591,7 +651,10 @@ async function fetchNetPlayzBlueVn(meta, normType, season, episode, opts = {}) {
     opts
   );
   const parsed = parseKaxateStreamingHtml(streamHtml);
-  if (!parsed) return [];
+  if (!parsed) {
+    console.warn(`[NetPlayz] Blue VN failed at kaxate stream parse for "${searchTitle}" (${hit.id})`);
+    return [];
+  }
 
   return [
     {

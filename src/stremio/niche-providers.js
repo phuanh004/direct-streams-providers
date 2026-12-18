@@ -10,12 +10,12 @@
  *                       streams up to 4K/1080p + captions (movies, TV, stand-up specials).
  *                   (2) Blue VN (hub.netplayz.top?route=blue -> freetube.com.mx -> moviking ->
  *                       cdn.kaxate.fun) -> direct HLS + subtitles for Vietnamese titles.
- *   - sweetfox.st : SAFE NO-OP STUB — live 2026-12-18 audit of kino.js confirmed sweetfox.st hosts
- *                   no media directly; every upstream server is either Cloudflare Turnstile-gated
- *                   (VidQueen/VidGold/VidMario -> q.vidgold.vip), explicitly refuses third-party
- *                   API use with HTTP 403 + PoW (Vidora -> hls.lol), binary-VM obfuscated (VidUp),
- *                   Cloudflare 403-blocked (Cinezo/VidCine), or duplicates Major 7Movies
- *                   (VidRift, VidLink). Kept as a safe stub; never bypasses challenges or 403s.
+ *   - sweetfox.st : LIVE pure-HTTP adapter (src/stremio/sweetfox-client.js) backed solely by
+ *                   the non-Turnstile Punkflix JSON API (punkflix.net/{movie,tv}/...json ->
+ *                   fMP4/CMAF HLS v7 up to 4K + VTT subtitles). q.vidgold.vip (VidQueen/VidGold/
+ *                   VidMario Turnstile-gated), Vidora (HTTP 403 + PoW), VidUp (binary VM), and
+ *                   Cinezo/VidCine (Cloudflare 403) are NEVER called. Fails fast on 403/404 with
+ *                   no retries.
  *   - racz.to     : DROPPED — shares Movy's exact 18 api.wecollege.net servers and subtitles.vidy.st.
  *
  * Each adapter formats resolved streams with `[Niche] <Source> - <quality>` naming and ExoPlayer
@@ -27,6 +27,9 @@ const {
   fetchNicheMetadata,
   getNetPlayzStreams: fetchNetPlayzStreamsRaw,
 } = require("./netplayz-client");
+const {
+  getSweetFoxStreams: fetchSweetFoxStreamsRaw,
+} = require("./sweetfox-client");
 
 const MEDIA_UA = "okhttp/4.12.0";
 
@@ -71,11 +74,18 @@ function parseSweetFoxUhdIndex(json) {
 }
 
 /**
- * SweetFox remains a safe no-op stub: all servers in kino.js are Turnstile-gated,
- * HTTP 403-refused, binary-VM obfuscated, or duplicates of Major 7Movies.
+ * SweetFox pure-HTTP Punkflix adapter: returns direct HLS (up to 4K) + VTT subtitles on hits,
+ * fails fast on 403/404 with zero retries, and never touches Turnstile-gated q.vidgold.vip.
  */
-async function getSweetFoxStreams() {
-  return [];
+async function getSweetFoxStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
+  return fetchSweetFoxStreamsRaw(
+    tmdbId,
+    mediaType,
+    season,
+    episode,
+    meta,
+    Object.assign({ formatStream: formatNicheStream }, opts || {})
+  );
 }
 
 async function getNetPlayzStreams(tmdbId, mediaType = "movie", season = 1, episode = 1, meta = null, opts = {}) {
